@@ -1,0 +1,60 @@
+# Project documentation, agent skills & session notes
+/docs/
+/AGENTS.md
+/.agents/
+/.claude/
+/.cursor/
+/.windsurf/
+/.gemini/
+/memory.md
+/OVERNIGHT_REPORT.md
+GEMINI.md
+CLAUDE.md
+
+# Security review outputs & reports
+.rust-review-results/
+*.sarif
+REPORT.md
+
+# Downloaded ML model weights & partial downloads (fetch via assets/models/download_models.*)
+assets/models/*.onnx
+assets/models/*.tmp
+
+# Test reports, coverage artifacts & Python test files
+# (Rust integration tests under crates/**/tests/ remain tracked.)
+test_*.py
+test-results/
+test_results/
+coverage/
+*.profraw
+*.profdata
+*.lcov
+junit*.xml
+test-report*
+test_report*
+
+# Build, backup, config & log artifacts
+/target/
+/dist/
+**/*.rs.bk
+*.exe
+*.dll
+*.lib
+*.exp
+*.pdb
+*.log
+.env
+config.toml
+test_config.toml
+__pycache__/
+.pytest_cache/
+*.pyc
+
+# OS & editor metadata
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*~

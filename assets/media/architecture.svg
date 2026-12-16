@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 416" width="960" height="416" role="img" aria-label="Airbornesis Runtime and Crate Architecture">
+  <defs>
+    <marker id="arr-white" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#FFFFFF" />
+    </marker>
+    <marker id="arr-muted" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#8B8B94" />
+    </marker>
+  </defs>
+
+  <rect x="2" y="2" width="956" height="412" rx="18" fill="#0A0A0C" stroke="#26262C" stroke-width="2" />
+
+  <text x="32" y="34" fill="#F4F4F5" font-family="Plus Jakarta Sans, Inter, Segoe UI, Arial, sans-serif" font-size="18" font-weight="700">Airbornesis — Runtime &amp; Crate Architecture</text>
+  <text x="32" y="54" fill="#8B8B94" font-family="JetBrains Mono, Consolas, monospace" font-size="11.5">Strict crate isolation · 1-slot frame mailbox · &lt;=12 ms capture-to-input pipeline · 100% offline</text>
+
+  <!-- Thread 1: Capture -->
+  <rect x="32" y="76" width="236" height="148" rx="14" fill="#141417" stroke="#26262C" stroke-width="1.5" />
+  <rect x="32" y="76" width="236" height="28" rx="14" fill="#1C1C21" />
+  <rect x="32" y="94" width="236" height="10" fill="#1C1C21" />
+  <text x="46" y="95" fill="#FFFFFF" font-family="Plus Jakarta Sans, Inter, Segoe UI, Arial, sans-serif" font-size="12" font-weight="700">1. CAPTURE THREAD (platform)</text>
+  <rect x="46" y="116" width="208" height="36" rx="8" fill="#0E0E11" stroke="#26262C" />
+  <text x="150" y="133" text-anchor="middle" fill="#F4F4F5" font-family="Plus Jakarta Sans, Inter, Segoe UI, Arial, sans-serif" font-size="12" font-weight="600">RGB Webcam (nokhwa)</text>
+  <text x="150" y="146" text-anchor="middle" fill="#8B8B94" font-family="JetBrains Mono, Consolas, monospace" font-size="10">640x480 @ 60 FPS native</text>
+  <rect x="46" y="164" width="208" height="46" rx="8" fill="#0E0E11" stroke="#26262C" />
+  <text x="150" y="182" text-anchor="middle" fill="#F4F4F5" font-family="Plus Jakarta Sans, Inter, Segoe UI, Arial, sans-serif" font-size="12" font-weight="600">LatestFrameMailbox</text>
+  <text x="150" y="198" text-anchor="middle" fill="#8B8B94" font-family="JetBrains Mono, Consolas, monospace" font-size="10">1-slot overwrite (drops stale)</text>
+
+  <!-- Arrow Capture -> Vision -->
+  <line x1="270" y1="150" x2="314" y2="150" stroke="#FFFFFF" stroke-width="1.75" marker-end="url(#arr-white)" />
+  <text x="292" y="142" text-anchor="middle" fill="#8B8B94" font-family="JetBrains Mono, Consolas, monospace" font-size="10">RGB24</text>
+
+  <!-- Thread 2: Vision -->
+  <rect x="318" y="76" width="292" height="148" rx="14" fill="#141417" stroke="#26262C" stroke-width="1.5" />
+  <rect x="318" y="76" width="292" height="28" rx="14" fill="#1C1C21" />
+  <rect x="318" y="94" width="292" height="10" fill="#1C1C21" />
+  <text x="332" y="95" fill="#FFFFFF" font-family="Plus Jakarta Sans, Inter, Segoe UI, Arial, sans-serif" font-size="12" font-weight="700">2. VISION INFERENCE (vision)</text>
+  <rect x="332" y="116" width="264" height="40" rx="8" fill="#0E0E11" stroke="#26262C" />
+  <text x="464" y="133" text-anchor="middle" fill="#F4F4F5" font-family="Plus Jakarta Sans, Inter, Segoe UI, Arial, sans-serif" font-size="12" font-weight="600">PalmDetector (192x192 NHWC)</text>
+  <text x="464" y="148" text-anchor="middle" fill="#8B8B94" font-family="JetBrains Mono, Consolas, monospace" font-size="10">2016 SSD anchors · 6 FPS idle search</text>
+  <rect x="332" y="166" width="264" height="44" rx="8" fill="#0E0E11" stroke="#26262C" />
+  <text x="464" y="184" text-anchor="middle" fill="#F4F4F5" font-family="Plus Jakarta Sans, Inter, Segoe UI, Arial, sans-serif" font-size="12" font-weight="600">HandLandmarkEstimator (224x224)</text>
+  <text x="464" y="199" text-anchor="middle" fill="#8B8B94" font-family="JetBrains Mono, Consolas, monospace" font-size="10">21 3D joints · ort (CPU / DirectML)</text>
+
+  <!-- Arrow Vision -> Core -->
+  <line x1="612" y1="150" x2="656" y2="150" stroke="#FFFFFF" stroke-width="1.75" marker-end="url(#arr-white)" />
+  <text x="634" y="142" text-anchor="middle" fill="#8B8B94" font-family="JetBrains Mono, Consolas, monospace" font-size="10">21 pts</text>
+
+  <!-- Thread 2: Core -->
+  <rect x="660" y="76" width="268" height="148" rx="14" fill="#141417" stroke="#26262C" stroke-width="1.5" />
+  <rect x="660" y="76" width="268" height="28" rx="14" fill="#1C1C21" />
+  <rect x="660" y="94" width="268" height="10" fill="#1C1C21" />
+  <text x="674" y="95" fill="#FFFFFF" font-family="Plus Jakarta Sans, Inter, Segoe UI, Arial, sans-serif" font-size="12" font-weight="700">3. CORE PIPELINE (core)</text>
+  <rect x="674" y="116" width="240" height="40" rx="8" fill="#0E0E11" stroke="#26262C" />
+  <text x="794" y="133" text-anchor="middle" fill="#F4F4F5" font-family="Plus Jakarta Sans, Inter, Segoe UI, Arial, sans-serif" font-size="12" font-weight="600">OneEuro + TouchpadBallistics</text>
+  <text x="794" y="148" text-anchor="middle" fill="#8B8B94" font-family="JetBrains Mono, Consolas, monospace" font-size="10">Predictive lead · sub-px accumulator</text>
+  <rect x="674" y="166" width="240" height="44" rx="8" fill="#0E0E11" stroke="#26262C" />
+  <text x="794" y="184" text-anchor="middle" fill="#F4F4F5" font-family="Plus Jakarta Sans, Inter, Segoe UI, Arial, sans-serif" font-size="12" font-weight="600">GestureStateMachine</text>
+  <text x="794" y="199" text-anchor="middle" fill="#8B8B94" font-family="JetBrains Mono, Consolas, monospace" font-size="10">#![forbid(unsafe_code)] · 0 allocs</text>
+
+  <!-- Arrow Core -> OS Input -->
+  <line x1="794" y1="226" x2="794" y2="254" stroke="#FFFFFF" stroke-width="1.75" marker-end="url(#arr-white)" />
+  <text x="804" y="244" fill="#8B8B94" font-family="JetBrains Mono, Consolas, monospace" font-size="10">ActionBatch [8]</text>
+
+  <!-- OS Input Injector -->
+  <rect x="660" y="258" width="268" height="130" rx="14" fill="#141417" stroke="#26262C" stroke-width="1.5" />
+  <rect x="660" y="258" width="268" height="28" rx="14" fill="#1C1C21" />
+  <rect x="660" y="276" width="268" height="10" fill="#1C1C21" />
+  <text x="674" y="277" fill="#FFFFFF" font-family="Plus Jakarta Sans, Inter, Segoe UI, Arial, sans-serif" font-size="12" font-weight="700">4. OS INJECTION (platform)</text>
+  <text x="676" y="308" fill="#F4F4F5" font-family="Plus Jakarta Sans, Inter, Segoe UI, Arial, sans-serif" font-size="12" font-weight="600">Windows 11: Win32 SendInput</text>
+  <text x="676" y="328" fill="#F4F4F5" font-family="Plus Jakarta Sans, Inter, Segoe UI, Arial, sans-serif" font-size="12" font-weight="600">Linux X11/Wayland: evdev / uinput</text>
+  <rect x="674" y="342" width="240" height="32" rx="8" fill="#0E0E11" stroke="#3A3A44" />
+  <circle cx="690" cy="358" r="3" fill="#22C55E" />
+  <text x="802" y="362" text-anchor="middle" fill="#D4D4D8" font-family="JetBrains Mono, Consolas, monospace" font-size="10.5">release_all() on loss / pause / exit</text>
+
+  <!-- Arrow Worker/Core <-> UI Bridge -->
+  <line x1="464" y1="254" x2="464" y2="228" stroke="#8B8B94" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arr-muted)" marker-start="url(#arr-muted)" />
+  <text x="474" y="244" fill="#8B8B94" font-family="JetBrains Mono, Consolas, monospace" font-size="10">ControlCommand / Telemetry</text>
+
+  <!-- UI, Bridge & System -->
+  <rect x="32" y="258" width="578" height="130" rx="14" fill="#141417" stroke="#26262C" stroke-width="1.5" />
+  <rect x="32" y="258" width="578" height="28" rx="14" fill="#1C1C21" />
+  <rect x="32" y="276" width="578" height="10" fill="#1C1C21" />
+  <text x="46" y="277" fill="#FFFFFF" font-family="Plus Jakarta Sans, Inter, Segoe UI, Arial, sans-serif" font-size="12" font-weight="700">5. UI, SYSTEM TRAY &amp; ORCHESTRATION (ui + app)</text>
+  <rect x="46" y="298" width="268" height="76" rx="8" fill="#0E0E11" stroke="#26262C" />
+  <text x="180" y="317" text-anchor="middle" fill="#F4F4F5" font-family="Plus Jakarta Sans, Inter, Segoe UI, Arial, sans-serif" font-size="12" font-weight="600">Monochrome Studio UI (Glow)</text>
+  <text x="180" y="335" text-anchor="middle" fill="#8B8B94" font-family="JetBrains Mono, Consolas, monospace" font-size="10">Full-bleed Live Stage + Stacked HUD</text>
+  <text x="180" y="352" text-anchor="middle" fill="#8B8B94" font-family="JetBrains Mono, Consolas, monospace" font-size="10">Curved Nav + 3-Step Calibrate</text>
+  <text x="180" y="367" text-anchor="middle" fill="#8B8B94" font-family="JetBrains Mono, Consolas, monospace" font-size="10">0% UI overhead when hidden</text>
+  <rect x="328" y="298" width="268" height="76" rx="8" fill="#0E0E11" stroke="#26262C" />
+  <text x="462" y="317" text-anchor="middle" fill="#F4F4F5" font-family="Plus Jakarta Sans, Inter, Segoe UI, Arial, sans-serif" font-size="12" font-weight="600">System Integration &amp; Safety</text>
+  <text x="462" y="335" text-anchor="middle" fill="#8B8B94" font-family="JetBrains Mono, Consolas, monospace" font-size="10">System Tray (tray-icon / ksni)</text>
+  <text x="462" y="352" text-anchor="middle" fill="#8B8B94" font-family="JetBrains Mono, Consolas, monospace" font-size="10">Win11 Precision Touchpad Sync</text>
+  <text x="462" y="367" text-anchor="middle" fill="#8B8B94" font-family="JetBrains Mono, Consolas, monospace" font-size="10">Global Hotkey + Panic Hook</text>
+</svg>

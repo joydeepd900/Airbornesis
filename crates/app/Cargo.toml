@@ -1,0 +1,28 @@
+[package]
+name = "airbornesis-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description.workspace = true
+readme.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "Airbornesis"
+path = "src/main.rs"
+
+[features]
+default = []
+embed-models = ["airbornesis-vision/embed-models"]
+
+[dependencies]
+airbornesis-core.workspace = true
+airbornesis-platform.workspace = true
+airbornesis-ui.workspace = true
+airbornesis-vision.workspace = true
+ctrlc.workspace = true
+directories.workspace = true

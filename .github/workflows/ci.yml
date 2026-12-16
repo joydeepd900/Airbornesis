@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: Linux (x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux system dev dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            pkg-config \
+            clang \
+            libclang-dev \
+            libudev-dev \
+            libv4l-dev \
+            libdbus-1-dev \
+            libgl-dev \
+            libegl-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libx11-dev \
+            libxcb1-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Download & verify ONNX models
+        run: bash assets/models/download_models.sh
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Clippy (workspace)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Clippy (embed-models)
+        run: cargo clippy -p airbornesis-vision -p airbornesis-app --features embed-models --all-targets -- -D warnings
+
+      - name: Test (workspace)
+        run: cargo test --workspace
+
+      - name: Test (embed-models)
+        run: cargo test -p airbornesis-vision -p airbornesis-app --features embed-models
+
+  windows:
+    name: Windows (x86_64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Download & verify ONNX models
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File assets/models/download_models.ps1
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Clippy (workspace)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Clippy (embed-models)
+        run: cargo clippy -p airbornesis-vision -p airbornesis-app --features embed-models --all-targets -- -D warnings
+
+      - name: Test (workspace)
+        run: cargo test --workspace
+
+      - name: Test (embed-models)
+        run: cargo test -p airbornesis-vision -p airbornesis-app --features embed-models

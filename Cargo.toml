@@ -1,0 +1,66 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core",
+    "crates/vision",
+    "crates/platform",
+    "crates/ui",
+    "crates/app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95.0"
+license = "Apache-2.0"
+repository = "https://github.com/joydeepd900/Airbornesis"
+description = "Offline, ultra-lightweight spatial hand-pointer and gesture controller for Windows 11 and Linux (Wayland/X11)"
+readme = "README.md"
+
+[workspace.dependencies]
+airbornesis-core = { path = "crates/core" }
+airbornesis-vision = { path = "crates/vision" }
+airbornesis-platform = { path = "crates/platform" }
+airbornesis-ui = { path = "crates/ui" }
+
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+toml = "0.8"
+directories = "6"
+ctrlc = "3"
+eframe = { version = "0.38.0", default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "default_fonts",
+    "glow",
+    "links",
+    "system_fonts",
+    "wayland",
+    "x11",
+] }
+png = "0.18"
+tray-icon = "0.27"
+ort = "=2.0.0-rc.15"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+nokhwa = { version = "0.10.11", features = ["input-native"] }
+evdev = "0.13.2"
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "deny"

@@ -1,0 +1,114 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows:
+    name: Build Windows x86_64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Download & verify ONNX models
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File assets/models/download_models.ps1
+
+      - name: Build standalone Windows release
+        run: cargo build --release -p airbornesis-app --features embed-models
+
+      - name: Package Windows binary
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/release/Airbornesis.exe dist/Airbornesis-windows-x86_64.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: airbornesis-windows-x86_64
+          path: dist/Airbornesis-windows-x86_64.exe
+
+  build-linux:
+    name: Build Linux x86_64
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux system dev dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            pkg-config \
+            clang \
+            libclang-dev \
+            libudev-dev \
+            libv4l-dev \
+            libdbus-1-dev \
+            libgl-dev \
+            libegl-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libx11-dev \
+            libxcb1-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Download & verify ONNX models
+        run: bash assets/models/download_models.sh
+
+      - name: Build standalone Linux release
+        run: cargo build --release -p airbornesis-app --features embed-models
+
+      - name: Package Linux binary
+        run: |
+          mkdir -p dist/airbornesis-linux-x86_64
+          cp target/release/Airbornesis dist/airbornesis-linux-x86_64/Airbornesis
+          chmod +x dist/airbornesis-linux-x86_64/Airbornesis
+          cp LICENSE THIRD_PARTY_NOTICES.md README.md Guide.md dist/airbornesis-linux-x86_64/
+          tar -C dist -czf dist/Airbornesis-linux-x86_64.tar.gz airbornesis-linux-x86_64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: airbornesis-linux-x86_64
+          path: dist/Airbornesis-linux-x86_64.tar.gz
+
+  publish-release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-windows, build-linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-assets
+          sha256sum Airbornesis-windows-x86_64.exe Airbornesis-linux-x86_64.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-assets/Airbornesis-windows-x86_64.exe
+            release-assets/Airbornesis-linux-x86_64.tar.gz
+            release-assets/SHA256SUMS.txt
+          generate_release_notes: true

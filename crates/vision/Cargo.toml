@@ -1,0 +1,27 @@
+[package]
+name = "airbornesis-vision"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+embed-models = []
+cuda = ["ort/cuda"]
+openvino = ["ort/openvino"]
+
+[dependencies]
+airbornesis-core.workspace = true
+ort.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+ort = { workspace = true, features = ["directml"] }
+
+[dev-dependencies]
+image.workspace = true

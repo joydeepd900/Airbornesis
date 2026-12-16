@@ -1,0 +1,42 @@
+#![forbid(unsafe_code)]
+
+//! Pure-Rust domain math, signal processing, configuration, and gesture FSM
+//! for Airbornesis. Zero OS, camera, or ONNX dependencies.
+
+pub mod actions;
+pub mod ballistics;
+pub mod bridge;
+pub mod config;
+pub mod filter;
+pub mod gesture_fsm;
+pub mod landmarks;
+pub mod math;
+pub mod pipeline;
+pub mod ring_buffer;
+
+pub use actions::{
+    ActionBatch, ActionEvent, GestureState, MouseButton, SystemShortcut, VirtualKey,
+};
+pub use ballistics::{ActiveZoneMapper, TouchpadBallistics, TouchpadBallisticsParams};
+pub use bridge::{
+    ActionLogEntry, CameraDescriptor, ControlCommand, LatencySample, PreviewFrame, RuntimeBridge,
+    RuntimeStatus, TelemetrySnapshot, TouchpadSwipeSyncStatus, UinputStatus,
+};
+pub use config::{
+    AppConfig, CURRENT_CONFIG_VERSION, CameraConfig, ComputeConfig, ComputeProvider, ConfigError,
+    GeneralConfig, GesturesConfig, PointerConfig, PointerMode, SwipeHorizontalAction,
+    SwipeVerticalAction,
+};
+pub use filter::{OneEuroFilter2D, OneEuroParams, PointerFilter, ScalarOneEuroFilter};
+pub use gesture_fsm::{
+    GestureStateMachine, PINKY_SWIPE_BOX_RADIUS, PINKY_VOLUME_ENGAGE_RADIUS,
+    PINKY_VOLUME_STEP_DIST, SWIPE_BOX_RADIUS,
+};
+pub use landmarks::{Finger, FingerCurlTracker, FingerPosture, HandLandmarks, PinchRatios};
+pub use math::{Vec2, Vec3, clamp_finite, smoothstep};
+pub use pipeline::CorePipeline;
+pub use ring_buffer::{MoveSample, RingBuffer};
+
+pub fn crate_name() -> &'static str {
+    "airbornesis-core"
+}
