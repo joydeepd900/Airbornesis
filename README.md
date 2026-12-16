@@ -23,6 +23,11 @@
 | :---: | :---: | :---: |
 | <img src="assets/media/live_tracking.png" alt="Live Hand Tracking and 21-Landmark Overlay" width="290" /> | <img src="assets/media/virtual_box_glider.png" alt="Virtual Box Swipes and Continuous Volume Glider" width="290" /> | <img src="assets/media/calibration_dashboard.png" alt="Dashboard and First-Run Calibration Wizard" width="290" /> |
 
+<p align="center">
+  <img src="assets/media/guide_gestures_preview.gif" alt="Built-in Animated Gesture Guide (Move Cursor, Fist Clutch, Left Click, Left Drag)" width="840" /><br />
+  <sub>Built-in animated <b>User Guide</b> — Move Cursor, Fist Clutch freeze, Left Click ripple, and Click-and-Hold Drag</sub>
+</p>
+
 ---
 
 ## Highlights
