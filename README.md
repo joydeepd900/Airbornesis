@@ -3,7 +3,7 @@
 <img src="assets/branding/readme_header.png" alt="Airbornesis" width="680" />
 
 <p>
-  <img src="https://img.shields.io/badge/release-v0.1.0-brightgreen?style=flat-square" alt="Release v0.1.0" />
+  <a href="https://github.com/joydeepd900/Airbornesis/releases/latest"><img src="https://img.shields.io/badge/release-v0.1.0-brightgreen?style=flat-square" alt="Latest Release v0.1.0" /></a>
   <img src="https://img.shields.io/badge/platform-Windows%2011%20%7C%20Linux%20(Wayland%20%7C%20X11)-555555?style=flat-square" alt="Platform Windows 11 and Linux Wayland X11" />
   <img src="https://img.shields.io/badge/rust-1.95%2B-B7410E?style=flat-square" alt="Rust 1.95+" />
   <img src="https://img.shields.io/badge/license-Apache--2.0-lightgrey?style=flat-square" alt="License Apache-2.0" />
@@ -11,7 +11,7 @@
 
 **Airbornesis** turns any standard RGB webcam into a 100% offline, ultra-lightweight **spatial touchpad** for Windows 11 and Linux (Wayland / X11)—written in Rust with MediaPipe ONNX hand tracking and native OS input injection.
 
-[Quick Start](#quick-start) · [Gesture Controls](#gesture-controls) · [User Guide](Guide.md) · [Build from Source](#build-from-source)
+[Quick Start](#quick-start) · [Latest Release](https://github.com/joydeepd900/Airbornesis/releases/latest) · [Gesture Controls](#gesture-controls) · [User Guide](Guide.md) · [Build from Source](#build-from-source)
 
 </div>
 
@@ -101,7 +101,7 @@ stateDiagram-v2
 ## Quick Start
 
 ### Option A: Standalone Executable (Windows 11 / Linux x64)
-1. Download the release binary for your OS from **Releases** (bundles the MediaPipe ONNX models—no repository clone or extra files required).
+1. Download the release binary for your OS from the **[Latest Release](https://github.com/joydeepd900/Airbornesis/releases/latest)** page (bundles the MediaPipe ONNX models—no repository clone or extra files required).
 2. Launch `Airbornesis.exe` (Windows) or `./Airbornesis` (Linux, after `chmod +x`) to open the dashboard and system tray.
 3. Run the **Calibration Wizard** once to fit your comfortable hand range and test gestures in sandbox mode.
 
