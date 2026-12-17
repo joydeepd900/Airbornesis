@@ -105,10 +105,57 @@ jobs:
           sha256sum Airbornesis-windows-x86_64.exe Airbornesis-linux-x86_64.tar.gz > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: Build release notes body
+        env:
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import textwrap
+
+          repo = os.environ["REPO"]
+          sums = {}
+          for line in pathlib.Path("release-assets/SHA256SUMS.txt").read_text(encoding="utf-8").splitlines():
+              parts = line.split()
+              if len(parts) >= 2:
+                  sums[parts[1].lstrip("*")] = parts[0]
+
+          win_sha = sums["Airbornesis-windows-x86_64.exe"]
+          lin_sha = sums["Airbornesis-linux-x86_64.tar.gz"]
+
+          body = textwrap.dedent(f"""\
+          > **Windows SmartScreen Notice:** `Airbornesis-windows-x86_64.exe` is open-source software and currently **unsigned** (no paid Authenticode certificate), so Windows may show *"Windows protected your PC"* on first launch. Click **More info → Run anyway**, verify the SHA-256 checksum below, or [build from source](https://github.com/{repo}#option-b-build-from-source).
+
+          ### SHA-256 Checksums
+          | Asset | SHA-256 |
+          | :--- | :--- |
+          | `Airbornesis-windows-x86_64.exe` | `{win_sha}` |
+          | `Airbornesis-linux-x86_64.tar.gz` | `{lin_sha}` |
+
+          <details>
+          <summary>Verify Checksums Locally</summary>
+
+          ```powershell
+          # Windows (PowerShell)
+          Get-FileHash .\\Airbornesis-windows-x86_64.exe -Algorithm SHA256
+          ```
+
+          ```bash
+          # Linux
+          sha256sum -c SHA256SUMS.txt
+          ```
+
+          </details>
+          """)
+          pathlib.Path("release-body.md").write_text(body, encoding="utf-8")
+          PY
+
       - uses: softprops/action-gh-release@v2
         with:
           files: |
             release-assets/Airbornesis-windows-x86_64.exe
             release-assets/Airbornesis-linux-x86_64.tar.gz
             release-assets/SHA256SUMS.txt
+          body_path: release-body.md
           generate_release_notes: true

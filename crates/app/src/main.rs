@@ -4,6 +4,7 @@
     windows_subsystem = "windows"
 )]
 
+mod doctor;
 mod runtime;
 
 use std::path::PathBuf;
@@ -18,6 +19,7 @@ use runtime::{ControllerRuntime, RuntimeDeps};
 
 struct CliOptions {
     headless: bool,
+    doctor: bool,
     config_path: Option<PathBuf>,
     models_dir: Option<PathBuf>,
     show_help: bool,
@@ -26,6 +28,7 @@ struct CliOptions {
 fn parse_cli() -> CliOptions {
     let mut opts = CliOptions {
         headless: false,
+        doctor: false,
         config_path: None,
         models_dir: None,
         show_help: false,
@@ -34,6 +37,7 @@ fn parse_cli() -> CliOptions {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--headless" => opts.headless = true,
+            "--doctor" | "doctor" => opts.doctor = true,
             "--help" | "-h" => opts.show_help = true,
             "--config" => {
                 opts.config_path = args.next().map(PathBuf::from);
@@ -81,16 +85,22 @@ fn resolve_models_dir(cli_override: Option<PathBuf>) -> PathBuf {
 
 fn main() -> ExitCode {
     let opts = parse_cli();
+    if opts.show_help || opts.doctor || opts.headless {
+        airbornesis_platform::attach_parent_console_if_needed();
+    }
     if opts.show_help {
         println!(
             "Airbornesis — spatial hand-pointer & gesture controller\n\
-             Usage: Airbornesis [--headless] [--config <path>] [--models-dir <dir>]"
+             Usage: Airbornesis [--doctor] [--headless] [--config <path>] [--models-dir <dir>]"
         );
         return ExitCode::SUCCESS;
     }
 
     let config_path = opts.config_path.unwrap_or_else(default_config_path);
     let models_dir = resolve_models_dir(opts.models_dir);
+    if opts.doctor {
+        return doctor::run_doctor(&config_path, &models_dir);
+    }
     let config = match AppConfig::load_or_default(&config_path) {
         Ok(cfg) => cfg,
         Err(err) => {

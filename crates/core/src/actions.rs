@@ -14,6 +14,7 @@ pub enum VirtualKey {
     Alt,
     Shift,
     Tab,
+    Escape,
     Left,
     Right,
     Up,

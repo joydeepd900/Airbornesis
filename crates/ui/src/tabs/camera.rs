@@ -143,6 +143,22 @@ pub fn show_with_pip(
 
                     setting_row(
                         ui,
+                        "Crowd Filter",
+                        Some("Ignore smaller background hands behind your desk"),
+                        true,
+                        false,
+                        |ui| {
+                            *changed |= pill_toggle_switch(
+                                ui,
+                                &mut config.camera.crowd_filter,
+                                "Crowd Filter",
+                            )
+                            .changed();
+                        },
+                    );
+
+                    setting_row(
+                        ui,
                         "Idle Power Saver",
                         Some("Palm search FPS when no hand is in view"),
                         false,
@@ -305,6 +321,107 @@ mod tests {
         assert!(
             actual_w <= 708.0,
             "long camera name + 4 EPs must not overflow 708px container (got {actual_w:.1})"
+        );
+    }
+
+    fn collect_shapes(
+        shape: &egui::Shape,
+        out_texts: &mut Vec<(String, egui::Pos2, f32)>,
+        out_rects: &mut Vec<egui::Rect>,
+    ) {
+        match shape {
+            egui::Shape::Text(t) => {
+                out_texts.push((t.galley.text().to_string(), t.pos, t.galley.size().y));
+            }
+            egui::Shape::Rect(r) => out_rects.push(r.rect),
+            egui::Shape::Vec(items) => {
+                for item in items {
+                    collect_shapes(item, out_texts, out_rects);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn camera_tab_renders_and_toggles_crowd_filter() {
+        let mut cfg = AppConfig::default();
+        assert!(!cfg.camera.crowd_filter);
+
+        let snap = TelemetrySnapshot::default();
+        let (bridge, _rx) = RuntimeBridge::new(snap.clone());
+        let preview = PreviewCanvas::default();
+        let mut pip_override = None;
+        let ctx = egui::Context::default();
+
+        let render = |cfg: &mut AppConfig, pip: &mut Option<bool>, raw: egui::RawInput| {
+            let mut changed = false;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 640.0),
+                    )),
+                    ..raw
+                },
+                |ui| {
+                    ui.set_max_width(708.0);
+                    changed = show_with_pip(ui, cfg, &snap, &bridge, &preview, true, pip);
+                },
+            );
+            out.textures_delta.clear();
+            (out, changed)
+        };
+
+        let (out1, _) = render(&mut cfg, &mut pip_override, egui::RawInput::default());
+        let mut texts = Vec::new();
+        let mut rects = Vec::new();
+        for clipped in &out1.shapes {
+            collect_shapes(&clipped.shape, &mut texts, &mut rects);
+        }
+
+        let label_cy = texts
+            .iter()
+            .find(|(text, _, _)| text == "Crowd Filter")
+            .map(|(_, pos, h)| pos.y + 0.5 * h)
+            .expect("Camera tab must render Crowd Filter setting row");
+
+        let switch_center = rects
+            .iter()
+            .filter(|r| (r.width() - 38.0).abs() < 0.5 && (r.height() - 20.0).abs() < 0.5)
+            .min_by(|a, b| {
+                (a.center().y - label_cy)
+                    .abs()
+                    .total_cmp(&(b.center().y - label_cy).abs())
+            })
+            .filter(|r| (r.center().y - label_cy).abs() < 18.0)
+            .map(|r| r.center())
+            .expect("Crowd Filter row must include a pill toggle switch");
+
+        let click_raw = egui::RawInput {
+            events: vec![
+                egui::Event::PointerMoved(switch_center),
+                egui::Event::PointerButton {
+                    pos: switch_center,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: switch_center,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let (_, changed) = render(&mut cfg, &mut pip_override, click_raw);
+        assert!(changed, "clicking Crowd Filter switch must report changed");
+        assert!(
+            cfg.camera.crowd_filter,
+            "clicking Crowd Filter switch must enable config.camera.crowd_filter"
         );
     }
 }

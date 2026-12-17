@@ -1,5 +1,6 @@
 use airbornesis_core::{
-    AppConfig, GesturesConfig, SwipeHorizontalAction, SwipeVerticalAction, TelemetrySnapshot,
+    AppConfig, GesturesConfig, LinuxWorkspaceShortcut, SwipeHorizontalAction, SwipeVerticalAction,
+    TelemetrySnapshot,
 };
 use eframe::egui;
 
@@ -328,6 +329,7 @@ pub fn show(ui: &mut egui::Ui, config: &mut AppConfig, telemetry: &TelemetrySnap
                         &format!("3F ({three_tag}) Horiz"),
                         &format!("3F ({three_tag}) Vert"),
                         sync_active,
+                        false,
                         eff3_h,
                         eff3_v,
                         &mut config.gestures.swipe_horizontal_action,
@@ -337,17 +339,25 @@ pub fn show(ui: &mut egui::Ui, config: &mut AppConfig, telemetry: &TelemetrySnap
                     let (eff4_h, eff4_v) = config
                         .gestures
                         .effective_four_finger_actions(&telemetry.touchpad_sync);
+                    let show_linux_workspace = cfg!(target_os = "linux");
                     *changed |= swipe_action_rows(
                         ui,
                         "4f_bank",
                         &format!("4F ({four_tag}) Horiz"),
                         &format!("4F ({four_tag}) Vert"),
                         sync_active,
+                        show_linux_workspace,
                         eff4_h,
                         eff4_v,
                         &mut config.gestures.four_finger_swipe_horizontal_action,
                         &mut config.gestures.four_finger_swipe_vertical_action,
                     );
+                    if show_linux_workspace {
+                        *changed |= linux_workspace_shortcut_row(
+                            ui,
+                            &mut config.gestures.linux_workspace_shortcut,
+                        );
+                    }
                 },
             );
         },
@@ -398,6 +408,56 @@ fn vertical_action_label(action: SwipeVerticalAction) -> &'static str {
     }
 }
 
+fn linux_workspace_shortcut_label(preset: LinuxWorkspaceShortcut) -> &'static str {
+    match preset {
+        LinuxWorkspaceShortcut::Auto => "Auto (DE Default)",
+        LinuxWorkspaceShortcut::SuperPageUpDown => "Super + PageUp / PageDown",
+        LinuxWorkspaceShortcut::CtrlAltArrows => "Ctrl + Alt + Left / Right",
+        LinuxWorkspaceShortcut::SuperCtrlArrows => "Super + Ctrl + Left / Right",
+        LinuxWorkspaceShortcut::SuperAltArrows => "Super + Alt + Left / Right",
+        LinuxWorkspaceShortcut::CtrlAltUpDown => "Ctrl + Alt + Up / Down",
+        LinuxWorkspaceShortcut::SuperCtrlUpDown => "Super + Ctrl + Up / Down",
+        LinuxWorkspaceShortcut::SuperTab => "Super + Tab / Shift+Tab",
+    }
+}
+
+fn linux_workspace_shortcut_row(ui: &mut egui::Ui, preset: &mut LinuxWorkspaceShortcut) -> bool {
+    let mut changed = false;
+    setting_row_wide(
+        ui,
+        "Linux Workspace Keys",
+        Some("GNOME/XFCE/KDE: Ctrl+Alt+Arrows · COSMIC: Super+Ctrl+Up/Dn"),
+        false,
+        |ui| {
+            egui::ComboBox::from_id_salt("linux_workspace_shortcut_combo")
+                .width(176.0)
+                .truncate()
+                .selected_text(linux_workspace_shortcut_label(*preset))
+                .show_ui(ui, |ui| {
+                    for option in [
+                        LinuxWorkspaceShortcut::Auto,
+                        LinuxWorkspaceShortcut::SuperPageUpDown,
+                        LinuxWorkspaceShortcut::CtrlAltArrows,
+                        LinuxWorkspaceShortcut::SuperCtrlArrows,
+                        LinuxWorkspaceShortcut::SuperAltArrows,
+                        LinuxWorkspaceShortcut::CtrlAltUpDown,
+                        LinuxWorkspaceShortcut::SuperCtrlUpDown,
+                        LinuxWorkspaceShortcut::SuperTab,
+                    ] {
+                        changed |= ui
+                            .selectable_value(
+                                preset,
+                                option,
+                                linux_workspace_shortcut_label(option),
+                            )
+                            .changed();
+                    }
+                });
+        },
+    );
+    changed
+}
+
 #[allow(clippy::too_many_arguments)]
 fn swipe_action_rows(
     ui: &mut egui::Ui,
@@ -405,6 +465,7 @@ fn swipe_action_rows(
     horiz_label: &str,
     vert_label: &str,
     sync_active: bool,
+    keep_bottom_divider: bool,
     effective_horiz: SwipeHorizontalAction,
     effective_vert: SwipeVerticalAction,
     manual_horiz: &mut SwipeHorizontalAction,
@@ -433,26 +494,36 @@ fn swipe_action_rows(
         });
     });
 
-    setting_row_wide(ui, vert_label, None, id_prefix == "3f_bank", |ui| {
-        ui.add_enabled_ui(!sync_active, |ui| {
-            egui::ComboBox::from_id_salt(format!("{id_prefix}_vert_combo"))
-                .width(176.0)
-                .truncate()
-                .selected_text(vertical_action_label(effective_vert))
-                .show_ui(ui, |ui| {
-                    for option in [
-                        SwipeVerticalAction::Overview,
-                        SwipeVerticalAction::WindowMaxMin,
-                        SwipeVerticalAction::Volume,
-                        SwipeVerticalAction::Disabled,
-                    ] {
-                        changed |= ui
-                            .selectable_value(manual_vert, option, vertical_action_label(option))
-                            .changed();
-                    }
-                });
-        });
-    });
+    setting_row_wide(
+        ui,
+        vert_label,
+        None,
+        id_prefix == "3f_bank" || keep_bottom_divider,
+        |ui| {
+            ui.add_enabled_ui(!sync_active, |ui| {
+                egui::ComboBox::from_id_salt(format!("{id_prefix}_vert_combo"))
+                    .width(176.0)
+                    .truncate()
+                    .selected_text(vertical_action_label(effective_vert))
+                    .show_ui(ui, |ui| {
+                        for option in [
+                            SwipeVerticalAction::Overview,
+                            SwipeVerticalAction::WindowMaxMin,
+                            SwipeVerticalAction::Volume,
+                            SwipeVerticalAction::Disabled,
+                        ] {
+                            changed |= ui
+                                .selectable_value(
+                                    manual_vert,
+                                    option,
+                                    vertical_action_label(option),
+                                )
+                                .changed();
+                        }
+                    });
+            });
+        },
+    );
 
     changed
 }
@@ -480,5 +551,20 @@ mod tests {
         });
         assert!(has_unicode_swap, "Gestures tab must use Unicode ↔ arrow");
         assert!(!has_ascii_swap, "ASCII <-> arrow must be removed");
+    }
+
+    #[test]
+    fn linux_workspace_shortcut_selector_renders_without_panic() {
+        let mut preset = LinuxWorkspaceShortcut::Auto;
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = linux_workspace_shortcut_row(ui, &mut preset);
+        });
+        out.textures_delta.clear();
+        let has_label = out.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Text(t) => t.galley.text().contains("Linux Workspace Keys"),
+            _ => false,
+        });
+        assert!(has_label);
     }
 }

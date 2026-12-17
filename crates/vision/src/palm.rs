@@ -130,27 +130,83 @@ pub fn nms_palms(candidates: &mut Vec<PalmDetection>, iou_threshold: f32) {
     *candidates = kept;
 }
 
+/// Filtering and ranking options for selecting a primary palm detection.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct PalmSelectOptions {
+    /// Previously tracked palm center in unmirrored pixel coordinates.
+    pub prev_center: Option<Vec2>,
+    /// Minimum required bounding-box extent (`max(width, height)`) in pixels.
+    pub min_box_px: f32,
+    /// When `prev_center` is `None`, weight competitive scores by foreground box size (`score * sqrt(area)`).
+    pub prefer_foreground_size: bool,
+}
+
+#[must_use]
+pub fn select_best_palm_filtered(
+    detections: &[PalmDetection],
+    options: PalmSelectOptions,
+) -> Option<&PalmDetection> {
+    let min_box_px = if options.min_box_px.is_finite() && options.min_box_px > 0.0 {
+        options.min_box_px
+    } else {
+        0.0
+    };
+
+    let is_eligible = |d: &&PalmDetection| {
+        d.score.is_finite()
+            && d.width.is_finite()
+            && d.height.is_finite()
+            && d.width.max(d.height) >= min_box_px
+    };
+
+    let top_score = detections
+        .iter()
+        .filter(is_eligible)
+        .map(|d| d.score)
+        .fold(f32::NEG_INFINITY, f32::max);
+    if !top_score.is_finite() {
+        return None;
+    }
+
+    let competitive_floor = (top_score - 0.15).max(PALM_SCORE_THRESHOLD).min(top_score);
+    let competitive = detections
+        .iter()
+        .filter(|d| is_eligible(d) && d.score >= competitive_floor);
+
+    if let Some(prev) = options.prev_center {
+        // Prefer the palm closest to the previous tracked palm among competitive detections
+        // so background faces or second hands don't steal focus.
+        return competitive.min_by(|a, b| {
+            let da = Vec2::new(a.cx, a.cy).distance(prev);
+            let db = Vec2::new(b.cx, b.cy).distance(prev);
+            da.total_cmp(&db)
+        });
+    }
+
+    if options.prefer_foreground_size {
+        return competitive.max_by(|a, b| {
+            let sa = a.score * (a.width.max(0.0) * a.height.max(0.0)).sqrt();
+            let sb = b.score * (b.width.max(0.0) * b.height.max(0.0)).sqrt();
+            sa.total_cmp(&sb).then_with(|| a.score.total_cmp(&b.score))
+        });
+    }
+
+    competitive.max_by(|a, b| a.score.total_cmp(&b.score))
+}
+
 #[must_use]
 pub fn select_best_palm(
     detections: &[PalmDetection],
     prev_center: Option<Vec2>,
 ) -> Option<&PalmDetection> {
-    let first = detections.first()?;
-    let Some(prev) = prev_center else {
-        return Some(first);
-    };
-
-    // Prefer the palm closest to the previous tracked palm among competitive detections
-    // so background faces or second hands don't steal focus.
-    detections
-        .iter()
-        .filter(|d| d.score >= (first.score - 0.15).max(PALM_SCORE_THRESHOLD))
-        .min_by(|a, b| {
-            let da = Vec2::new(a.cx, a.cy).distance(prev);
-            let db = Vec2::new(b.cx, b.cy).distance(prev);
-            da.total_cmp(&db)
-        })
-        .or(Some(first))
+    select_best_palm_filtered(
+        detections,
+        PalmSelectOptions {
+            prev_center,
+            min_box_px: 0.0,
+            prefer_foreground_size: true,
+        },
+    )
 }
 
 pub struct PalmDetector {
@@ -204,6 +260,25 @@ impl PalmDetector {
         height: u32,
         prev_center: Option<Vec2>,
     ) -> Result<Option<PalmDetection>, VisionError> {
+        self.detect_filtered(
+            rgb,
+            width,
+            height,
+            PalmSelectOptions {
+                prev_center,
+                min_box_px: 0.0,
+                prefer_foreground_size: true,
+            },
+        )
+    }
+
+    pub fn detect_filtered(
+        &mut self,
+        rgb: &[u8],
+        width: u32,
+        height: u32,
+        options: PalmSelectOptions,
+    ) -> Result<Option<PalmDetection>, VisionError> {
         let letterbox = letterbox_rgb24(rgb, width, height, &mut self.input_buf)?;
         let input_tensor = TensorRef::from_array_view((
             [1usize, PALM_INPUT_SIZE, PALM_INPUT_SIZE, 3],
@@ -223,7 +298,7 @@ impl PalmDetector {
             &mut self.candidates,
         )?;
         nms_palms(&mut self.candidates, PALM_NMS_IOU_THRESHOLD);
-        Ok(select_best_palm(&self.candidates, prev_center).copied())
+        Ok(select_best_palm_filtered(&self.candidates, options).copied())
     }
 }
 
@@ -302,5 +377,59 @@ mod tests {
         let picked = select_best_palm(&dets, Some(Vec2::new(second.cx, second.cy)))
             .expect("select best palm");
         assert!((picked.cx - second.cx).abs() < 1e-4);
+    }
+
+    fn synthetic_palm(cx: f32, cy: f32, size: f32, score: f32) -> PalmDetection {
+        PalmDetection {
+            score,
+            cx,
+            cy,
+            width: size,
+            height: size,
+            keypoints: [Vec2::new(cx, cy); 7],
+        }
+    }
+
+    #[test]
+    fn select_best_palm_prefers_larger_foreground_palm_on_initial_acquisition() {
+        let distant_bg = synthetic_palm(100.0, 120.0, 30.0, 0.92);
+        let desk_user = synthetic_palm(320.0, 260.0, 120.0, 0.80);
+        let candidates = [distant_bg, desk_user];
+        let picked = select_best_palm(&candidates, None).expect("pick foreground palm");
+        assert!((picked.cx - desk_user.cx).abs() < 1e-4);
+
+        let real_palm = synthetic_palm(300.0, 240.0, 100.0, 0.95);
+        let giant_bogus = synthetic_palm(200.0, 200.0, 400.0, 0.61);
+        let mixed = [real_palm, giant_bogus];
+        let picked_real = select_best_palm(&mixed, None).expect("reject marginal giant box");
+        assert!((picked_real.cx - real_palm.cx).abs() < 1e-4);
+    }
+
+    #[test]
+    fn select_best_palm_filtered_rejects_candidates_below_min_box_px() {
+        let tiny = synthetic_palm(80.0, 90.0, 22.0, 0.96);
+        let only_tiny = [tiny];
+        let none_picked = select_best_palm_filtered(
+            &only_tiny,
+            PalmSelectOptions {
+                prev_center: None,
+                min_box_px: 30.0,
+                prefer_foreground_size: true,
+            },
+        );
+        assert!(none_picked.is_none());
+
+        let desk_user = synthetic_palm(340.0, 240.0, 80.0, 0.72);
+        let both = [tiny, desk_user];
+        let picked = select_best_palm_filtered(
+            &both,
+            PalmSelectOptions {
+                prev_center: None,
+                min_box_px: 30.0,
+                prefer_foreground_size: true,
+            },
+        )
+        .expect("tiny candidate excluded before top_score margin");
+        assert!((picked.cx - desk_user.cx).abs() < 1e-4);
     }
 }

@@ -1,12 +1,12 @@
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use airbornesis_core::{AppConfig, HandLandmarks, Vec2};
 use ort::environment::Environment;
 
 use crate::error::VisionError;
 use crate::landmarks::HandLandmarkEstimator;
-use crate::palm::PalmDetector;
+use crate::palm::{PalmDetection, PalmDetector, PalmSelectOptions};
 use crate::preprocess::HandRoi;
 use crate::session::ModelSource;
 
@@ -19,6 +19,12 @@ const EMBEDDED_HANDPOSE_ONNX: &[u8] =
 
 const HAND_CONFIDENCE_THRESHOLD: f32 = 0.50;
 const TRACKING_LOSS_FRAMES: u32 = 3;
+const PALM_MEMORY_TTL: Duration = Duration::from_secs(4);
+const CROWD_MIN_FOREGROUND_NORM: f32 = 0.055;
+const CROWD_LOCK_HOLD: Duration = Duration::from_millis(500);
+const CROWD_LOCK_SCALE_RATIO: f32 = 0.55;
+const CROWD_LOCK_MAX_FLOOR_NORM: f32 = 0.11;
+const CROWD_LOCK_EXPIRY: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TrackingMode {
@@ -49,7 +55,7 @@ pub struct VisionPipeline {
     handpose: HandLandmarkEstimator,
     mode: TrackingMode,
     prev_roi: Option<HandRoi>,
-    prev_palm_center: Option<Vec2>,
+    tracker: PalmAcquisitionTracker,
     low_conf_streak: u32,
     idle_since: Instant,
     last_search_at: Option<Instant>,
@@ -68,7 +74,7 @@ impl VisionPipeline {
             handpose,
             mode: TrackingMode::Searching,
             prev_roi: None,
-            prev_palm_center: None,
+            tracker: PalmAcquisitionTracker::default(),
             low_conf_streak: 0,
             idle_since: Instant::now(),
             last_search_at: None,
@@ -180,7 +186,7 @@ impl VisionPipeline {
             handpose,
             mode: TrackingMode::Searching,
             prev_roi: None,
-            prev_palm_center: None,
+            tracker: PalmAcquisitionTracker::default(),
             low_conf_streak: 0,
             idle_since: Instant::now(),
             last_search_at: None,
@@ -201,9 +207,18 @@ impl VisionPipeline {
     pub fn reset_tracking(&mut self) {
         self.mode = TrackingMode::Searching;
         self.prev_roi = None;
-        self.prev_palm_center = None;
+        self.tracker.hard_reset();
         self.low_conf_streak = 0;
         self.idle_since = Instant::now();
+        self.last_search_at = None;
+    }
+
+    fn soft_reset_to_searching(&mut self, now: Instant) {
+        self.mode = TrackingMode::Searching;
+        self.prev_roi = None;
+        self.tracker.on_soft_reset(now);
+        self.low_conf_streak = 0;
+        self.idle_since = now;
         self.last_search_at = None;
     }
 
@@ -233,10 +248,14 @@ impl VisionPipeline {
                 }
                 self.last_search_at = Some(total_start);
 
+                let palm_opts = self.tracker.select_options(
+                    width,
+                    height,
+                    config.camera.crowd_filter,
+                    total_start,
+                );
                 let palm_start = Instant::now();
-                let detection = self
-                    .palm
-                    .detect(rgb, width, height, self.prev_palm_center)?;
+                let detection = self.palm.detect_filtered(rgb, width, height, palm_opts)?;
                 let palm_ms = palm_start.elapsed().as_secs_f32() * 1000.0;
 
                 let Some(det) = detection else {
@@ -261,10 +280,19 @@ impl VisionPipeline {
                 let landmark_ms = lm_start.elapsed().as_secs_f32() * 1000.0;
 
                 if raw_lm.confidence >= HAND_CONFIDENCE_THRESHOLD {
+                    let confirm_now = Instant::now();
                     self.mode = TrackingMode::Tracking;
                     self.low_conf_streak = 0;
-                    self.idle_since = Instant::now();
-                    self.update_roi_from_unmirrored(&raw_lm, width, height);
+                    self.idle_since = confirm_now;
+                    self.tracker.on_acquisition_confirmed(
+                        width,
+                        height,
+                        det,
+                        unmirrored_palm_center(&raw_lm, width, height),
+                        config.camera.crowd_filter,
+                        confirm_now,
+                    );
+                    self.prev_roi = Some(HandRoi::from_landmarks(&raw_lm.points, width, height));
                     let output_lm = apply_mirror(raw_lm, config.camera.mirror_horizontal);
                     return Ok(VisionOutput {
                         landmarks: Some(output_lm),
@@ -292,6 +320,10 @@ impl VisionPipeline {
                 })
             }
             TrackingMode::Tracking => {
+                if !self.tracker.matches_dimensions(width, height) {
+                    self.reset_tracking();
+                    return self.process_rgb24(rgb, width, height, config);
+                }
                 let Some(roi) = self.prev_roi else {
                     self.reset_tracking();
                     return self.process_rgb24(rgb, width, height, config);
@@ -306,7 +338,7 @@ impl VisionPipeline {
                 if raw_lm.confidence < HAND_CONFIDENCE_THRESHOLD {
                     self.low_conf_streak = self.low_conf_streak.saturating_add(1);
                     if self.low_conf_streak >= TRACKING_LOSS_FRAMES {
-                        self.reset_tracking();
+                        self.soft_reset_to_searching(Instant::now());
                     }
                     return Ok(VisionOutput {
                         landmarks: None,
@@ -321,9 +353,17 @@ impl VisionPipeline {
                     });
                 }
 
+                let confirm_now = Instant::now();
                 self.low_conf_streak = 0;
-                self.idle_since = Instant::now();
-                self.update_roi_from_unmirrored(&raw_lm, width, height);
+                self.idle_since = confirm_now;
+                self.tracker.on_tracking_confirmed(
+                    width,
+                    height,
+                    unmirrored_palm_center(&raw_lm, width, height),
+                    config.camera.crowd_filter,
+                    confirm_now,
+                );
+                self.prev_roi = Some(HandRoi::from_landmarks(&raw_lm.points, width, height));
                 let output_lm = apply_mirror(raw_lm, config.camera.mirror_horizontal);
 
                 Ok(VisionOutput {
@@ -352,15 +392,152 @@ impl VisionPipeline {
         let min_interval_s = 1.0 / config.camera.idle_search_fps.clamp(1, 30) as f32;
         now.duration_since(last).as_secs_f32() < min_interval_s
     }
+}
 
-    fn update_roi_from_unmirrored(&mut self, raw_lm: &HandLandmarks, width: u32, height: u32) {
-        let anchor_norm = raw_lm.palm_anchor();
-        self.prev_palm_center = Some(Vec2::new(
-            anchor_norm.x * width as f32,
-            anchor_norm.y * height as f32,
-        ));
-        self.prev_roi = Some(HandRoi::from_landmarks(&raw_lm.points, width, height));
+#[derive(Debug, Clone, Default)]
+struct PalmAcquisitionTracker {
+    frame_dims: Option<(u32, u32)>,
+    last_center: Option<Vec2>,
+    pending_palm_norm: Option<f32>,
+    lost_at: Option<Instant>,
+    tracking_started_at: Option<Instant>,
+    last_seen_at: Option<Instant>,
+    locked_palm_norm: Option<f32>,
+}
+
+impl PalmAcquisitionTracker {
+    fn hard_reset(&mut self) {
+        *self = Self::default();
     }
+
+    fn matches_dimensions(&self, width: u32, height: u32) -> bool {
+        self.frame_dims.is_none_or(|dims| dims == (width, height))
+    }
+
+    fn sync_dimensions(&mut self, width: u32, height: u32) {
+        if !self.matches_dimensions(width, height) {
+            self.hard_reset();
+        }
+        self.frame_dims = Some((width, height));
+    }
+
+    fn on_soft_reset(&mut self, now: Instant) {
+        self.lost_at = self.last_center.map(|_| now);
+        self.tracking_started_at = None;
+        self.pending_palm_norm = None;
+    }
+
+    fn select_options(
+        &mut self,
+        width: u32,
+        height: u32,
+        crowd_filter: bool,
+        now: Instant,
+    ) -> PalmSelectOptions {
+        self.sync_dimensions(width, height);
+
+        if let Some(lost_at) = self.lost_at
+            && now.saturating_duration_since(lost_at) >= PALM_MEMORY_TTL
+        {
+            self.last_center = None;
+            self.lost_at = None;
+            self.pending_palm_norm = None;
+        }
+
+        if !crowd_filter {
+            self.locked_palm_norm = None;
+            return PalmSelectOptions {
+                prev_center: self.last_center,
+                min_box_px: 0.0,
+                prefer_foreground_size: true,
+            };
+        }
+
+        if let (Some(_), Some(last_seen)) = (self.locked_palm_norm, self.last_seen_at)
+            && now.saturating_duration_since(last_seen) >= CROWD_LOCK_EXPIRY
+        {
+            self.locked_palm_norm = None;
+        }
+
+        let min_norm = match self.locked_palm_norm {
+            Some(locked) => (locked * CROWD_LOCK_SCALE_RATIO)
+                .clamp(CROWD_MIN_FOREGROUND_NORM, CROWD_LOCK_MAX_FLOOR_NORM),
+            None => CROWD_MIN_FOREGROUND_NORM,
+        };
+        let min_dim = width.min(height) as f32;
+        let min_box_px = if min_dim > 0.0 {
+            min_norm * min_dim
+        } else {
+            0.0
+        };
+
+        PalmSelectOptions {
+            prev_center: self.last_center,
+            min_box_px,
+            prefer_foreground_size: true,
+        }
+    }
+
+    fn on_acquisition_confirmed(
+        &mut self,
+        width: u32,
+        height: u32,
+        det: PalmDetection,
+        center_px: Vec2,
+        crowd_filter: bool,
+        now: Instant,
+    ) {
+        self.sync_dimensions(width, height);
+        self.last_center = Some(center_px);
+        self.lost_at = None;
+        self.last_seen_at = Some(now);
+        self.pending_palm_norm = normalized_palm_size(&det, width, height);
+        self.tracking_started_at = Some(now);
+        if !crowd_filter {
+            self.locked_palm_norm = None;
+        }
+    }
+
+    fn on_tracking_confirmed(
+        &mut self,
+        width: u32,
+        height: u32,
+        center_px: Vec2,
+        crowd_filter: bool,
+        now: Instant,
+    ) {
+        self.sync_dimensions(width, height);
+        self.last_center = Some(center_px);
+        self.lost_at = None;
+        self.last_seen_at = Some(now);
+
+        if !crowd_filter {
+            self.locked_palm_norm = None;
+            return;
+        }
+
+        if let (Some(started), Some(pending)) = (self.tracking_started_at, self.pending_palm_norm)
+            && now.saturating_duration_since(started) >= CROWD_LOCK_HOLD
+        {
+            self.locked_palm_norm = Some(match self.locked_palm_norm {
+                Some(existing) => existing.max(pending),
+                None => pending,
+            });
+        }
+    }
+}
+
+fn normalized_palm_size(det: &PalmDetection, width: u32, height: u32) -> Option<f32> {
+    let min_dim = width.min(height) as f32;
+    if min_dim <= 0.0 || !det.width.is_finite() || !det.height.is_finite() {
+        return None;
+    }
+    Some(det.width.max(det.height).max(0.0) / min_dim)
+}
+
+fn unmirrored_palm_center(raw_lm: &HandLandmarks, width: u32, height: u32) -> Vec2 {
+    let anchor_norm = raw_lm.palm_anchor();
+    Vec2::new(anchor_norm.x * width as f32, anchor_norm.y * height as f32)
 }
 
 fn apply_mirror(mut lm: HandLandmarks, mirror_horizontal: bool) -> HandLandmarks {
@@ -433,5 +610,100 @@ mod tests {
         let mirrored = apply_mirror(lm, true);
         assert!((mirrored.points[0].x - 0.75).abs() < 1e-6);
         assert!(!mirrored.is_right_hand);
+    }
+
+    fn palm_box(size: f32) -> crate::palm::PalmDetection {
+        crate::palm::PalmDetection {
+            score: 0.90,
+            cx: 320.0,
+            cy: 240.0,
+            width: size,
+            height: size,
+            keypoints: [Vec2::new(320.0, 240.0); 7],
+        }
+    }
+
+    #[test]
+    fn soft_reset_preserves_palm_memory_until_ttl_and_clears_on_resize_or_hard_reset() {
+        use std::time::Duration;
+
+        let t0 = Instant::now();
+        let mut tracker = PalmAcquisitionTracker::default();
+        let center = Vec2::new(200.0, 220.0);
+
+        tracker.on_acquisition_confirmed(640, 480, palm_box(80.0), center, false, t0);
+        tracker.on_soft_reset(t0 + Duration::from_millis(100));
+
+        let within_ttl = tracker.select_options(640, 480, false, t0 + Duration::from_secs(2));
+        assert_eq!(within_ttl.prev_center, Some(center));
+
+        let expired = tracker.select_options(640, 480, false, t0 + Duration::from_millis(4200));
+        assert_eq!(expired.prev_center, None);
+
+        let center2 = Vec2::new(300.0, 250.0);
+        tracker.on_acquisition_confirmed(
+            640,
+            480,
+            palm_box(80.0),
+            center2,
+            false,
+            t0 + Duration::from_secs(5),
+        );
+        tracker.on_soft_reset(t0 + Duration::from_secs(5));
+        let resized = tracker.select_options(1280, 720, false, t0 + Duration::from_secs(6));
+        assert_eq!(resized.prev_center, None);
+
+        tracker.on_acquisition_confirmed(
+            1280,
+            720,
+            palm_box(120.0),
+            center2,
+            false,
+            t0 + Duration::from_secs(7),
+        );
+        tracker.on_soft_reset(t0 + Duration::from_secs(7));
+        tracker.hard_reset();
+        let reset = tracker.select_options(1280, 720, false, t0 + Duration::from_secs(8));
+        assert_eq!(reset.prev_center, None);
+    }
+
+    #[test]
+    fn crowd_filter_locks_size_only_after_hold_and_caps_floor() {
+        use std::time::Duration;
+
+        let t0 = Instant::now();
+        let mut tracker = PalmAcquisitionTracker::default();
+        let center = Vec2::new(320.0, 240.0);
+
+        let baseline = tracker.select_options(640, 480, true, t0);
+        assert!((baseline.min_box_px - 0.055 * 480.0).abs() < 1e-3);
+
+        // Short (< 500 ms) tracking burst must not commit a primary hand-size lock.
+        tracker.on_acquisition_confirmed(640, 480, palm_box(144.0), center, true, t0);
+        tracker.on_tracking_confirmed(640, 480, center, true, t0 + Duration::from_millis(200));
+        tracker.on_soft_reset(t0 + Duration::from_millis(250));
+        let still_baseline =
+            tracker.select_options(640, 480, true, t0 + Duration::from_millis(300));
+        assert!((still_baseline.min_box_px - 0.055 * 480.0).abs() < 1e-3);
+
+        // Normal hand (0.16 * 480 = 76.8 px) held >= 500 ms locks floor at 0.16 * 0.55 = 0.088.
+        let t1 = t0 + Duration::from_secs(1);
+        tracker.on_acquisition_confirmed(640, 480, palm_box(76.8), center, true, t1);
+        tracker.on_tracking_confirmed(640, 480, center, true, t1 + Duration::from_millis(550));
+        tracker.on_soft_reset(t1 + Duration::from_millis(600));
+        let locked_mid = tracker.select_options(640, 480, true, t1 + Duration::from_millis(700));
+        assert!((locked_mid.min_box_px - 0.088 * 480.0).abs() < 1e-2);
+
+        // Larger/closer hand (0.36 * 480 = 172.8 px) upgrades lock, capped at MAX_FLOOR_NORM (0.11).
+        let t2 = t1 + Duration::from_secs(1);
+        tracker.on_acquisition_confirmed(640, 480, palm_box(172.8), center, true, t2);
+        tracker.on_tracking_confirmed(640, 480, center, true, t2 + Duration::from_millis(550));
+        tracker.on_soft_reset(t2 + Duration::from_millis(600));
+        let capped_floor = tracker.select_options(640, 480, true, t2 + Duration::from_millis(700));
+        assert!((capped_floor.min_box_px - 0.11 * 480.0).abs() < 1e-2);
+
+        // Lock expires after 15s without an accepted hand.
+        let expired = tracker.select_options(640, 480, true, t2 + Duration::from_secs(16));
+        assert!((expired.min_box_px - 0.055 * 480.0).abs() < 1e-3);
     }
 }

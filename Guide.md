@@ -30,13 +30,18 @@ Both scripts verify SHA-256 hashes and place `palm_detection_mediapipe_2023feb.o
   # Linux
   ./target/release/Airbornesis
   ```
+- **Diagnostics Mode (`--doctor`):**
+  ```bash
+  Airbornesis --doctor
+  ```
+  Verifies `config.toml`, ONNX models + warmup inference, DirectML / execution providers, live webcam capture FPS, Linux `/dev/uinput` + `input` group membership, and Linux desktop workspace shortcuts.
 - **Headless Terminal Mode (no GUI window, `Ctrl+C` exits safely):**
   ```bash
   Airbornesis --headless
   ```
 - **Optional CLI Flags:**
   ```text
-  Airbornesis [--headless] [--config <path>] [--models-dir <dir>]
+  Airbornesis [--doctor] [--headless] [--config <path>] [--models-dir <dir>]
   ```
 - **Linux Only (`/dev/uinput` & GNOME Tray):** If virtual input creation fails on Linux, ensure the `uinput` module is loaded (`sudo modprobe uinput`) and apply the udev rule shown in the `System` tab (grants `input` group access to `/dev/uinput`). *(Note: granting `GROUP="input", MODE="0660"` allows any process under that user account to inject virtual keyboard and pointer events.)* On GNOME Shell, enable `gnome-shell-extension-appindicator` so the `ksni` tray icon renders in the top bar.
 
@@ -56,7 +61,7 @@ Hold one open hand comfortably in view of your webcam (`~40–70 cm` away, good 
 | **Middle Click** | **Thumb + Ring** pinch, release `< 450 ms` | Emits Middle Mouse Click on release (holding `>= 450 ms` cancels safely without clicking). *(Toggleable under Gestures.)* |
 | **2D Smooth Scroll** | **Two Fingers Up:** Extend **Index + Middle** together (not spread in V), curl **Ring + Pinky** (thumb relaxed, tucked, or out), hold `90 ms`, then glide | Freezes cursor during the `90 ms` entry hold, then scrolls vertically/horizontally. Defaults: **Natural Direction** (hand UP scrolls content UP), **Axis Lock** (clean straight vertical/horizontal scrolling), and **Kinetic Inertia** coasting when you drop back smoothly. **Opening all four fingers into an Open Palm (or clenching a Fist) stops scroll inertia immediately.** |
 | **Pinch Zoom (`Ctrl + Wheel`)** | **Three-Way V-Spread:** Extend **Thumb + Index + Middle** spread apart (`Index–Middle` apart, Ring + Pinky curled), hold `85 ms` | Spreading **Thumb <-> Index** wider zooms in; bringing them closer zooms out (`Ctrl + Wheel` in crisp detent steps). *(Toggleable under Gestures.)* |
-| **3-Finger Pinky Swipe — Horiz (Virtual Box)** | Curl **Index + Middle + Ring** and raise **only Pinky** (thumb relaxed/curled won't click), pause `75 ms` until the **dashed fingertip box** locks around your **Pinky tip**, then push your Pinky past the **Left** or **Right** edge (`±0.11`) | Default **Alt-Tab Window Switch** (`550 ms` cooldown). Also supports **Virtual Desktops** (**Left** → Next Desktop `Win+Ctrl+Right`; **Right** → Previous Desktop `Win+Ctrl+Left`) and **Media Tracks** (**Left** → Previous Track; **Right** → Next Track). Syncs with Windows 3-finger Touchpad presets (turn off **Touchpad Sync** under **Gestures** to pick manually). |
+| **3-Finger Pinky Swipe — Horiz (Virtual Box)** | Curl **Index + Middle + Ring** and raise **only Pinky** (thumb relaxed/curled won't click), pause `75 ms` until the **dashed fingertip box** locks around your **Pinky tip**, then push your Pinky past the **Left** or **Right** edge (`±0.11`) | Default **Alt-Tab Window Switch** (`550 ms` cooldown; emits `Alt+Tab` on Windows/KDE/XFCE/Cinnamon and `Alt+Escape` on GNOME so it cycles windows strictly within your current workspace). Also supports **Virtual Desktops** (**Left** → Next Desktop/Workspace; **Right** → Previous Desktop/Workspace — emits `Win+Ctrl+Right/Left` on Windows 11 and DE-appropriate workspace keys on Linux, e.g. `Ctrl+Alt+Right/Left` on GNOME/XFCE/Cinnamon/MATE/KDE) and **Media Tracks** (**Left** → Previous Track; **Right** → Next Track). Syncs with Windows 3-finger Touchpad presets (turn off **Touchpad Sync** under **Gestures** to pick manually). |
 | **3-Finger Pinky Swipe — Vert (Virtual Box)** | Raise **only Pinky**, pause `75 ms` to lock the **dashed fingertip box** around your **Pinky tip**, then push past an edge (`±0.11`) or glide smoothly Up/Down (`Volume` mode) | Default **Overview**: **Up** = Task View (`Win + Tab` / `Super`), **Down** = Show Desktop (`Win + D` / `Super + D`). Optional **Window Max / Restore-Min** (**Up** = Maximize `Win+Up`, **Down** = Restore then Minimize on 2nd swipe `Win+Down`) and **Audio Volume** (axis-latched **continuous Up/Down glide** while Pinky stays raised — sideways drift won't trigger Media/Window switches once Volume engages). *(Stays inside `FistClutch` if you lift Pinky alone from a closed Fist — open >= 2 fingers first.)* |
 | **4-Finger Index Swipe — Horiz (Virtual Box)** | Curl **Middle + Ring + Pinky** and raise **only Index** (thumb relaxed/curled won't click), pause `75 ms` until the **dashed fingertip box** locks around your **Index tip**, then push your Index past the **Left** or **Right** edge (`±0.11`) | Default **Virtual Desktops** (**Left** → Next Desktop; **Right** → Previous Desktop). Supports the same option set: **Virtual Desktops**, **Alt-Tab**, **Media Tracks**, or **Disabled**. Syncs with Windows 11 `FourFingerSlideEnabled` when **Touchpad Sync** is enabled. |
 | **4-Finger Index Swipe — Vert (Virtual Box)** | Raise **only Index**, pause `75 ms` to lock the **dashed fingertip box** around your **Index tip**, then push past an edge (`±0.11`) or glide smoothly Up/Down (`Volume` mode) | Default **Overview** (Task View / Show Desktop). Supports **Overview**, **Window Max / Restore-Min**, **Audio Volume** (axis-latched continuous glide on `INDEX_TIP`), or **Disabled**. *(Stays inside `FistClutch` if lifting Index alone from a closed Fist — open >= 2 fingers first.)* |
@@ -89,8 +94,8 @@ Once the dashboard window is open (`960x640`), the centered **Relative | Absolut
 
 1. **Live:** Full-bleed rounded camera + monochrome 21-landmark stage, translucent bottom-left status card (with `30 FPS` preview switch and last 4 gesture events), and vertically stacked **Pause / Resume Control** hero button above the **Performance** latency/sparkline card.
 2. **Pointer:** Switch between **Relative Touchpad** and **Absolute Box** via the top capsule, tune **Sensitivity** (`0.2–3.0`), **Acceleration** (`0–1`), **Smoothness** (`0–1`), **Predictive Lead** (`0–25 ms`), **Micro-Deadzone**, **Click-Lookback** (`0–140 ms`), **Drag Hold** (`100–700 ms`, default `300 ms`), **Active Zone** bounds (`[Left, Top, Right, Bottom]`), and an optional corner PiP live preview toggle (`Show PiP` / `Hide PiP`).
-3. **Gestures:** Organized into *Clicks & Scrolling* and *Zoom & Multi-Finger Swipes* cards: toggle Right Click and Middle Click; choose Pinch Sensitivity presets (**Tight `0.24`**, **Balanced `0.28`**, **Relaxed `0.32`**); configure 2D Scroll toggles (Enable, Natural Direction, Axis Lock, Kinetic Inertia, Scroll Speed `0.3–3.0`); toggle Pinch Zoom, **3-Finger Swipes**, and **4-Finger Swipes**; flip **Swap 3F ↔ 4F** pill switch to swap 3-finger vs 4-finger controls between Pinky-Up and Index-Up without altering saved preferences; toggle **Touchpad Sync** (reads `ThreeFingerSlideEnabled` & `FourFingerSlideEnabled` modes `0–3`), or turn off **Touchpad Sync** to customize 3-Finger and 4-Finger Horizontal/Vertical combos independently (`Alt-Tab`, `Virtual Desktops`, `Media Tracks`, `Disabled`; `Overview`, `Window Max / Restore-Min`, `Audio Volume`, `Disabled`).
-4. **Camera:** Select webcam device + `Refresh`, switch `30` / `60 FPS`, toggle **Selfie Mirror**, set **Idle Power Saver FPS** (`3–15 FPS` when no hand is present), choose ONNX **Execution Provider** (**CPU**, **DirectML**, etc.), set intra-op threads, and toggle the optional corner PiP preview.
+3. **Gestures:** Organized into *Clicks & Scrolling* and *Zoom & Multi-Finger Swipes* cards: toggle Right Click and Middle Click; choose Pinch Sensitivity presets (**Tight `0.24`**, **Balanced `0.28`**, **Relaxed `0.32`**); configure 2D Scroll toggles (Enable, Natural Direction, Axis Lock, Kinetic Inertia, Scroll Speed `0.3–3.0`); toggle Pinch Zoom, **3-Finger Swipes**, and **4-Finger Swipes**; flip **Swap 3F ↔ 4F** pill switch to swap 3-finger vs 4-finger controls between Pinky-Up and Index-Up without altering saved preferences; toggle **Touchpad Sync** (reads `ThreeFingerSlideEnabled` & `FourFingerSlideEnabled` modes `0–3`), or turn off **Touchpad Sync** to customize 3-Finger and 4-Finger Horizontal/Vertical combos independently (`Alt-Tab`, `Virtual Desktops`, `Media Tracks`, `Disabled`; `Overview`, `Window Max / Restore-Min`, `Audio Volume`, `Disabled`), plus **Linux Workspace Keys** on Linux (`Auto`, `Super + PageUp / PageDown`, `Ctrl + Alt + Left / Right`, etc.).
+4. **Camera:** Select webcam device + `Refresh`, switch `30` / `60 FPS`, toggle **Selfie Mirror** or **Crowd Filter** (lock to foreground hand size and ignore passersby behind your desk), set **Idle Power Saver FPS** (`3–15 FPS` when no hand is present), choose ONNX **Execution Provider** (**CPU**, **DirectML**, etc.), set intra-op threads, and toggle the optional corner PiP preview.
 5. **System:** Full-width *Diagnostics & Latency* card with stage timings (`Capture`, `Palm`, `Landmark`, `Total`, `FPS`) and area sparkline, *Startup & Hotkeys* (`Start Minimized`, `Start Paused`, global hotkey), and *Environment & Config* (OS input backend / Linux `/dev/uinput` helper, `Copy Config Path`, `Reset All Settings`).
 6. **User Guide:** Built-in interactive manual with 10 live animated monochrome gesture cards and a shortcuts/tray reference summary.
 
@@ -126,6 +131,7 @@ preferred_fps = 60
 mirror_horizontal = true
 idle_search_fps = 6
 idle_timeout_ms = 1500
+crowd_filter = false
 
 [compute]
 provider = "cpu"       # "cpu" | "directml" | "cuda" | "openvino"
@@ -161,11 +167,17 @@ swipe_horizontal_action = "alt_tab"                    # "alt_tab" | "virtual_de
 swipe_vertical_action = "overview"                       # "overview" | "window_max_min" | "volume" | "disabled"
 four_finger_swipe_horizontal_action = "virtual_desktop"  # "virtual_desktop" | "alt_tab" | "media_tracks" | "disabled"
 four_finger_swipe_vertical_action = "overview"           # "overview" | "window_max_min" | "volume" | "disabled"
+linux_workspace_shortcut = "auto"                        # "auto" | "super_page_up_down" | "ctrl_alt_arrows" | "super_ctrl_arrows" | "super_alt_arrows" | "ctrl_alt_up_down" | "super_ctrl_up_down" | "super_tab"
 ```
 
 ---
 
 ## 6. Troubleshooting Quick Tips
+
+- **Quick system health check:** Run `Airbornesis --doctor` to verify config parsing, ONNX model warmup, DirectML/CPU execution providers, live webcam FPS, `/dev/uinput` + `input` group membership, and Linux workspace shortcuts.
+- **People walking behind your desk (shared spaces):** Airbornesis already favors larger foreground palms on initial acquisition and remembers your last hand location briefly (`4s`) across short hand drops. If background people keep catching tracking when you raise your hand, turn on **Crowd Filter** under **Camera** (`crowd_filter = true`) so Stage-1 acquisition rejects smaller/distant background palms (`< 5.5%` frame height, raising up to `11%` after holding your hand for `500 ms`).
+- **Webcam disconnected or busy:** Airbornesis releases all held inputs immediately, keeps transient decode glitches from dropping the stream, and retries camera connection automatically with bounded exponential backoff (`~15.5s` across 5 attempts). If the camera remains disconnected after retries exhaust, reconnect it (or choose another device in **Camera**) and click **Resume**.
+- **Linux Virtual Desktops / Workspaces don't switch:** `Auto` picks `Ctrl+Alt+Left/Right` on GNOME, XFCE, Cinnamon, MATE, and KDE (and `Super+Ctrl+Up/Down` on COSMIC). If your desktop uses custom shortcuts (or KDE Plasma has KWin's workspace next/prev unbound), change **Linux Workspace Keys** under **Gestures** (or run `Airbornesis --doctor` to inspect your active GNOME binding).
 
 - **Benchmarking with `bench_image` (`os error 3`):** Replace the placeholder `path\to\hand_photo.jpg` with an actual image file on disk, e.g.:
   ```powershell

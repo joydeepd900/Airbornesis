@@ -9,9 +9,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
     MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
     MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, MapVirtualKeyW,
-    SendInput, VIRTUAL_KEY, VK_D, VK_DOWN, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN,
-    VK_MEDIA_NEXT_TRACK, VK_MEDIA_PREV_TRACK, VK_NEXT, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR,
-    VK_RIGHT, VK_TAB, VK_UP, VK_VOLUME_DOWN, VK_VOLUME_UP,
+    SendInput, VIRTUAL_KEY, VK_D, VK_DOWN, VK_ESCAPE, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT,
+    VK_LWIN, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PREV_TRACK, VK_NEXT, VK_OEM_MINUS, VK_OEM_PLUS,
+    VK_PRIOR, VK_RIGHT, VK_TAB, VK_UP, VK_VOLUME_DOWN, VK_VOLUME_UP,
 };
 
 use crate::error::PlatformError;
@@ -263,6 +263,7 @@ fn to_virtual_key(key: VirtualKey) -> VIRTUAL_KEY {
         VirtualKey::Alt => VK_LMENU,
         VirtualKey::Shift => VK_LSHIFT,
         VirtualKey::Tab => VK_TAB,
+        VirtualKey::Escape => VK_ESCAPE,
         VirtualKey::Left => VK_LEFT,
         VirtualKey::Right => VK_RIGHT,
         VirtualKey::Up => VK_UP,
@@ -315,6 +316,7 @@ mod tests {
         assert_eq!(to_virtual_key(VirtualKey::MediaPrev), VK_MEDIA_PREV_TRACK);
         assert_eq!(to_virtual_key(VirtualKey::Up), VK_UP);
         assert_eq!(to_virtual_key(VirtualKey::Down), VK_DOWN);
+        assert_eq!(to_virtual_key(VirtualKey::Escape), VK_ESCAPE);
     }
 
     #[test]
@@ -333,6 +335,10 @@ mod tests {
         assert!(
             !key_input_flags(VK_TAB, KEYBD_EVENT_FLAGS(0)).contains(KEYEVENTF_EXTENDEDKEY),
             "VK_TAB must not include KEYEVENTF_EXTENDEDKEY"
+        );
+        assert!(
+            !key_input_flags(VK_ESCAPE, KEYBD_EVENT_FLAGS(0)).contains(KEYEVENTF_EXTENDEDKEY),
+            "VK_ESCAPE must not include KEYEVENTF_EXTENDEDKEY"
         );
     }
 

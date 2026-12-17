@@ -141,7 +141,7 @@ dependencies = [
 
 [[package]]
 name = "airbornesis-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "airbornesis-core",
  "airbornesis-platform",
@@ -153,7 +153,7 @@ dependencies = [
 
 [[package]]
 name = "airbornesis-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -162,7 +162,7 @@ dependencies = [
 
 [[package]]
 name = "airbornesis-platform"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "airbornesis-core",
  "evdev",
@@ -173,7 +173,7 @@ dependencies = [
 
 [[package]]
 name = "airbornesis-ui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "airbornesis-core",
  "eframe",
@@ -183,7 +183,7 @@ dependencies = [
 
 [[package]]
 name = "airbornesis-vision"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "airbornesis-core",
  "image",

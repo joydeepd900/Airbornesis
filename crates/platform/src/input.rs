@@ -1,6 +1,124 @@
-use airbornesis_core::{ActionEvent, MouseButton, SystemShortcut, VirtualKey};
+use airbornesis_core::{
+    ActionEvent, LinuxWorkspaceShortcut, MouseButton, SystemShortcut, VirtualKey,
+};
 
 use crate::error::PlatformError;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinuxDesktopEnv {
+    Gnome,
+    Cosmic,
+    Kde,
+    Xfce,
+    Cinnamon,
+    Mate,
+    Hyprland,
+    Sway,
+    Other,
+}
+
+impl LinuxDesktopEnv {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Gnome => "GNOME",
+            Self::Cosmic => "COSMIC",
+            Self::Kde => "KDE Plasma",
+            Self::Xfce => "XFCE",
+            Self::Cinnamon => "Cinnamon",
+            Self::Mate => "MATE",
+            Self::Hyprland => "Hyprland",
+            Self::Sway => "Sway",
+            Self::Other => "Linux Desktop",
+        }
+    }
+}
+
+#[must_use]
+pub fn parse_linux_desktop_env(
+    xdg_current_desktop: Option<&str>,
+    desktop_session: Option<&str>,
+) -> LinuxDesktopEnv {
+    for raw in [xdg_current_desktop, desktop_session].into_iter().flatten() {
+        for token in raw.split(':') {
+            let t = token.trim().to_ascii_lowercase();
+            if t.is_empty() {
+                continue;
+            }
+            if t.contains("cosmic") {
+                return LinuxDesktopEnv::Cosmic;
+            }
+            if matches!(
+                t.as_str(),
+                "gnome" | "ubuntu" | "unity" | "budgie" | "pantheon" | "zorin"
+            ) || t.contains("gnome")
+            {
+                return LinuxDesktopEnv::Gnome;
+            }
+            if t == "kde" || t.contains("plasma") {
+                return LinuxDesktopEnv::Kde;
+            }
+            if t.contains("xfce") {
+                return LinuxDesktopEnv::Xfce;
+            }
+            if t.contains("cinnamon") {
+                return LinuxDesktopEnv::Cinnamon;
+            }
+            if t == "mate" {
+                return LinuxDesktopEnv::Mate;
+            }
+            if t.contains("hyprland") {
+                return LinuxDesktopEnv::Hyprland;
+            }
+            if t == "sway" {
+                return LinuxDesktopEnv::Sway;
+            }
+        }
+    }
+    LinuxDesktopEnv::Other
+}
+
+#[must_use]
+pub fn detect_linux_desktop_env() -> LinuxDesktopEnv {
+    let xdg = std::env::var("XDG_CURRENT_DESKTOP").ok();
+    let session = std::env::var("DESKTOP_SESSION").ok();
+    parse_linux_desktop_env(xdg.as_deref(), session.as_deref())
+}
+
+#[must_use]
+pub const fn resolve_linux_workspace_shortcut(
+    pref: LinuxWorkspaceShortcut,
+    desktop: LinuxDesktopEnv,
+) -> LinuxWorkspaceShortcut {
+    match pref {
+        LinuxWorkspaceShortcut::Auto => match desktop {
+            LinuxDesktopEnv::Cosmic => LinuxWorkspaceShortcut::SuperCtrlUpDown,
+            LinuxDesktopEnv::Gnome
+            | LinuxDesktopEnv::Kde
+            | LinuxDesktopEnv::Xfce
+            | LinuxDesktopEnv::Cinnamon
+            | LinuxDesktopEnv::Mate
+            | LinuxDesktopEnv::Hyprland
+            | LinuxDesktopEnv::Sway
+            | LinuxDesktopEnv::Other => LinuxWorkspaceShortcut::CtrlAltArrows,
+        },
+        explicit => explicit,
+    }
+}
+
+#[must_use]
+pub const fn linux_workspace_shortcut_keys_label(resolved: LinuxWorkspaceShortcut) -> &'static str {
+    match resolved {
+        LinuxWorkspaceShortcut::Auto => "Auto (DE Default)",
+        LinuxWorkspaceShortcut::SuperPageUpDown => "Super + PageUp / PageDown",
+        LinuxWorkspaceShortcut::CtrlAltArrows => "Ctrl + Alt + Left / Right",
+        LinuxWorkspaceShortcut::SuperCtrlArrows => "Super + Ctrl + Left / Right",
+        LinuxWorkspaceShortcut::SuperAltArrows => "Super + Alt + Left / Right",
+        LinuxWorkspaceShortcut::CtrlAltUpDown => "Ctrl + Alt + Up / Down",
+        LinuxWorkspaceShortcut::SuperCtrlUpDown => "Super + Ctrl + Up / Down",
+        LinuxWorkspaceShortcut::SuperTab => "Super + Tab / Shift+Tab",
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UinputHealth {
@@ -29,12 +147,86 @@ pub fn normalized_to_u16(norm: f32) -> u16 {
 }
 
 #[must_use]
-pub fn shortcut_keys(shortcut: SystemShortcut, is_linux: bool) -> &'static [VirtualKey] {
+pub fn shortcut_keys_for(
+    shortcut: SystemShortcut,
+    is_linux: bool,
+    workspace_pref: LinuxWorkspaceShortcut,
+    linux_desktop: LinuxDesktopEnv,
+) -> &'static [VirtualKey] {
     match shortcut {
-        SystemShortcut::DesktopNext => &[VirtualKey::Meta, VirtualKey::Ctrl, VirtualKey::Right],
-        SystemShortcut::DesktopPrev => &[VirtualKey::Meta, VirtualKey::Ctrl, VirtualKey::Left],
-        SystemShortcut::AltTabNext => &[VirtualKey::Alt, VirtualKey::Tab],
-        SystemShortcut::AltTabPrev => &[VirtualKey::Alt, VirtualKey::Shift, VirtualKey::Tab],
+        SystemShortcut::DesktopNext => {
+            if !is_linux {
+                &[VirtualKey::Meta, VirtualKey::Ctrl, VirtualKey::Right]
+            } else {
+                match resolve_linux_workspace_shortcut(workspace_pref, linux_desktop) {
+                    LinuxWorkspaceShortcut::SuperPageUpDown => {
+                        &[VirtualKey::Meta, VirtualKey::PageDown]
+                    }
+                    LinuxWorkspaceShortcut::Auto | LinuxWorkspaceShortcut::CtrlAltArrows => {
+                        &[VirtualKey::Ctrl, VirtualKey::Alt, VirtualKey::Right]
+                    }
+                    LinuxWorkspaceShortcut::SuperCtrlArrows => {
+                        &[VirtualKey::Meta, VirtualKey::Ctrl, VirtualKey::Right]
+                    }
+                    LinuxWorkspaceShortcut::SuperAltArrows => {
+                        &[VirtualKey::Meta, VirtualKey::Alt, VirtualKey::Right]
+                    }
+                    LinuxWorkspaceShortcut::CtrlAltUpDown => {
+                        &[VirtualKey::Ctrl, VirtualKey::Alt, VirtualKey::Down]
+                    }
+                    LinuxWorkspaceShortcut::SuperCtrlUpDown => {
+                        &[VirtualKey::Meta, VirtualKey::Ctrl, VirtualKey::Down]
+                    }
+                    LinuxWorkspaceShortcut::SuperTab => &[VirtualKey::Meta, VirtualKey::Tab],
+                }
+            }
+        }
+        SystemShortcut::DesktopPrev => {
+            if !is_linux {
+                &[VirtualKey::Meta, VirtualKey::Ctrl, VirtualKey::Left]
+            } else {
+                match resolve_linux_workspace_shortcut(workspace_pref, linux_desktop) {
+                    LinuxWorkspaceShortcut::SuperPageUpDown => {
+                        &[VirtualKey::Meta, VirtualKey::PageUp]
+                    }
+                    LinuxWorkspaceShortcut::Auto | LinuxWorkspaceShortcut::CtrlAltArrows => {
+                        &[VirtualKey::Ctrl, VirtualKey::Alt, VirtualKey::Left]
+                    }
+                    LinuxWorkspaceShortcut::SuperCtrlArrows => {
+                        &[VirtualKey::Meta, VirtualKey::Ctrl, VirtualKey::Left]
+                    }
+                    LinuxWorkspaceShortcut::SuperAltArrows => {
+                        &[VirtualKey::Meta, VirtualKey::Alt, VirtualKey::Left]
+                    }
+                    LinuxWorkspaceShortcut::CtrlAltUpDown => {
+                        &[VirtualKey::Ctrl, VirtualKey::Alt, VirtualKey::Up]
+                    }
+                    LinuxWorkspaceShortcut::SuperCtrlUpDown => {
+                        &[VirtualKey::Meta, VirtualKey::Ctrl, VirtualKey::Up]
+                    }
+                    LinuxWorkspaceShortcut::SuperTab => {
+                        &[VirtualKey::Meta, VirtualKey::Shift, VirtualKey::Tab]
+                    }
+                }
+            }
+        }
+        SystemShortcut::AltTabNext => {
+            if is_linux && linux_desktop == LinuxDesktopEnv::Gnome {
+                // GNOME's default Alt+Tab (`switch-applications`) spans all workspaces and can
+                // jump to another desktop; Alt+Escape (`cycle-windows`) cycles windows strictly
+                // within the current workspace.
+                &[VirtualKey::Alt, VirtualKey::Escape]
+            } else {
+                &[VirtualKey::Alt, VirtualKey::Tab]
+            }
+        }
+        SystemShortcut::AltTabPrev => {
+            if is_linux && linux_desktop == LinuxDesktopEnv::Gnome {
+                &[VirtualKey::Alt, VirtualKey::Shift, VirtualKey::Escape]
+            } else {
+                &[VirtualKey::Alt, VirtualKey::Shift, VirtualKey::Tab]
+            }
+        }
         SystemShortcut::TaskOverview => {
             if is_linux {
                 &[VirtualKey::Meta]
@@ -50,6 +242,16 @@ pub fn shortcut_keys(shortcut: SystemShortcut, is_linux: bool) -> &'static [Virt
         SystemShortcut::VolumeUp => &[VirtualKey::VolumeUp],
         SystemShortcut::VolumeDown => &[VirtualKey::VolumeDown],
     }
+}
+
+#[must_use]
+pub fn shortcut_keys(shortcut: SystemShortcut, is_linux: bool) -> &'static [VirtualKey] {
+    shortcut_keys_for(
+        shortcut,
+        is_linux,
+        LinuxWorkspaceShortcut::Auto,
+        detect_linux_desktop_env(),
+    )
 }
 
 /// Accumulates hi-res scroll units (`120` = 1 legacy detent) and emits discrete
@@ -82,6 +284,19 @@ pub fn dispatch_actions(
     injector: &mut dyn InputInjector,
     actions: &[ActionEvent],
 ) -> Result<(), PlatformError> {
+    dispatch_actions_with_workspace_shortcut(injector, actions, LinuxWorkspaceShortcut::Auto)
+}
+
+pub fn dispatch_actions_with_workspace_shortcut(
+    injector: &mut dyn InputInjector,
+    actions: &[ActionEvent],
+    workspace_pref: LinuxWorkspaceShortcut,
+) -> Result<(), PlatformError> {
+    let linux_desktop = if cfg!(target_os = "linux") {
+        detect_linux_desktop_env()
+    } else {
+        LinuxDesktopEnv::Other
+    };
     for &action in actions {
         match action {
             ActionEvent::MoveRelative { dx, dy } => injector.move_relative(dx, dy)?,
@@ -98,7 +313,12 @@ pub fn dispatch_actions(
                 injector.key_combo(&keys[..n])?;
             }
             ActionEvent::Shortcut(shortcut) => {
-                let keys = shortcut_keys(shortcut, cfg!(target_os = "linux"));
+                let keys = shortcut_keys_for(
+                    shortcut,
+                    cfg!(target_os = "linux"),
+                    workspace_pref,
+                    linux_desktop,
+                );
                 injector.key_combo(keys)?;
             }
             ActionEvent::ReleaseAll => injector.release_all(),
@@ -252,6 +472,139 @@ mod tests {
         assert_eq!(
             shortcut_keys(SystemShortcut::VolumeDown, true),
             &[VirtualKey::VolumeDown]
+        );
+    }
+
+    #[test]
+    fn linux_desktop_detection_and_workspace_shortcuts_map_correctly() {
+        assert_eq!(
+            parse_linux_desktop_env(Some("GNOME"), None),
+            LinuxDesktopEnv::Gnome
+        );
+        assert_eq!(
+            parse_linux_desktop_env(Some("ubuntu:GNOME"), None),
+            LinuxDesktopEnv::Gnome
+        );
+        assert_eq!(
+            parse_linux_desktop_env(Some("pop:GNOME"), None),
+            LinuxDesktopEnv::Gnome
+        );
+        assert_eq!(
+            parse_linux_desktop_env(Some("COSMIC"), None),
+            LinuxDesktopEnv::Cosmic
+        );
+        assert_eq!(
+            parse_linux_desktop_env(Some("KDE"), None),
+            LinuxDesktopEnv::Kde
+        );
+        assert_eq!(
+            parse_linux_desktop_env(Some("XFCE"), None),
+            LinuxDesktopEnv::Xfce
+        );
+        assert_eq!(
+            parse_linux_desktop_env(Some("X-Cinnamon"), None),
+            LinuxDesktopEnv::Cinnamon
+        );
+
+        // Windows keeps Win+Ctrl+Left/Right regardless of Linux workspace preference.
+        assert_eq!(
+            shortcut_keys_for(
+                SystemShortcut::DesktopNext,
+                false,
+                LinuxWorkspaceShortcut::Auto,
+                LinuxDesktopEnv::Gnome
+            ),
+            &[VirtualKey::Meta, VirtualKey::Ctrl, VirtualKey::Right]
+        );
+
+        // GNOME Auto uses Ctrl + Alt + Right/Left for workspaces (avoids Super overlay-key
+        // interception under uinput) and Alt + Escape for current-workspace window cycling.
+        assert_eq!(
+            shortcut_keys_for(
+                SystemShortcut::DesktopNext,
+                true,
+                LinuxWorkspaceShortcut::Auto,
+                LinuxDesktopEnv::Gnome
+            ),
+            &[VirtualKey::Ctrl, VirtualKey::Alt, VirtualKey::Right]
+        );
+        assert_eq!(
+            shortcut_keys_for(
+                SystemShortcut::DesktopPrev,
+                true,
+                LinuxWorkspaceShortcut::Auto,
+                LinuxDesktopEnv::Gnome
+            ),
+            &[VirtualKey::Ctrl, VirtualKey::Alt, VirtualKey::Left]
+        );
+        assert_eq!(
+            shortcut_keys_for(
+                SystemShortcut::AltTabNext,
+                true,
+                LinuxWorkspaceShortcut::Auto,
+                LinuxDesktopEnv::Gnome
+            ),
+            &[VirtualKey::Alt, VirtualKey::Escape]
+        );
+        assert_eq!(
+            shortcut_keys_for(
+                SystemShortcut::AltTabPrev,
+                true,
+                LinuxWorkspaceShortcut::Auto,
+                LinuxDesktopEnv::Gnome
+            ),
+            &[VirtualKey::Alt, VirtualKey::Shift, VirtualKey::Escape]
+        );
+        assert_eq!(
+            shortcut_keys_for(
+                SystemShortcut::AltTabNext,
+                true,
+                LinuxWorkspaceShortcut::Auto,
+                LinuxDesktopEnv::Kde
+            ),
+            &[VirtualKey::Alt, VirtualKey::Tab]
+        );
+
+        // XFCE / Cinnamon / KDE Auto defaults to Ctrl + Alt + Left/Right.
+        assert_eq!(
+            shortcut_keys_for(
+                SystemShortcut::DesktopNext,
+                true,
+                LinuxWorkspaceShortcut::Auto,
+                LinuxDesktopEnv::Xfce
+            ),
+            &[VirtualKey::Ctrl, VirtualKey::Alt, VirtualKey::Right]
+        );
+
+        // COSMIC Auto defaults to Super + Ctrl + Down/Up.
+        assert_eq!(
+            shortcut_keys_for(
+                SystemShortcut::DesktopNext,
+                true,
+                LinuxWorkspaceShortcut::Auto,
+                LinuxDesktopEnv::Cosmic
+            ),
+            &[VirtualKey::Meta, VirtualKey::Ctrl, VirtualKey::Down]
+        );
+
+        // Explicit overrides work cleanly on any Linux DE.
+        assert_eq!(
+            shortcut_keys_for(
+                SystemShortcut::DesktopPrev,
+                true,
+                LinuxWorkspaceShortcut::SuperAltArrows,
+                LinuxDesktopEnv::Gnome
+            ),
+            &[VirtualKey::Meta, VirtualKey::Alt, VirtualKey::Left]
+        );
+        assert_eq!(
+            shortcut_keys_for(
+                SystemShortcut::DesktopPrev,
+                true,
+                LinuxWorkspaceShortcut::SuperTab,
+                LinuxDesktopEnv::Hyprland
+            ),
+            &[VirtualKey::Meta, VirtualKey::Shift, VirtualKey::Tab]
         );
     }
 }

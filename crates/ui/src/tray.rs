@@ -157,7 +157,13 @@ impl TrayController {
             (TrayVisualState::Paused, _) => match status {
                 RuntimeStatus::ModelsMissing => "Status: Models Missing".to_string(),
                 RuntimeStatus::VisionError => "Status: Vision Error (Paused)".to_string(),
-                RuntimeStatus::CameraError => "Status: Camera Error (Paused)".to_string(),
+                RuntimeStatus::CameraError => {
+                    if paused {
+                        "Status: Camera Error (Paused)".to_string()
+                    } else {
+                        "Status: Camera Reconnecting...".to_string()
+                    }
+                }
                 _ => "Status: Paused".to_string(),
             },
         };

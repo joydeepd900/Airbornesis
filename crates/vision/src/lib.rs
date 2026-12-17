@@ -15,7 +15,8 @@ pub use anchors::{NUM_PALM_ANCHORS, PALM_INPUT_SIZE, SsdAnchor, generate_palm_an
 pub use error::VisionError;
 pub use landmarks::{HandLandmarkEstimator, decode_hand_landmarks};
 pub use palm::{
-    PalmDetection, PalmDetector, bbox_iou, decode_palm_candidates, nms_palms, select_best_palm,
+    PalmDetection, PalmDetector, PalmSelectOptions, bbox_iou, decode_palm_candidates, nms_palms,
+    select_best_palm, select_best_palm_filtered,
 };
 pub use pipeline::{TrackingMode, VisionOutput, VisionPipeline, VisionTimings};
 pub use preprocess::{

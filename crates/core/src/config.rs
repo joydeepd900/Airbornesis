@@ -68,6 +68,20 @@ pub enum SwipeVerticalAction {
     Disabled,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LinuxWorkspaceShortcut {
+    #[default]
+    Auto,
+    SuperPageUpDown,
+    CtrlAltArrows,
+    SuperCtrlArrows,
+    SuperAltArrows,
+    CtrlAltUpDown,
+    SuperCtrlUpDown,
+    SuperTab,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GeneralConfig {
@@ -98,6 +112,8 @@ pub struct CameraConfig {
     pub mirror_horizontal: bool,
     pub idle_search_fps: u32,
     pub idle_timeout_ms: u32,
+    /// Opt-in foreground palm size filter and lock to ignore people walking behind you.
+    pub crowd_filter: bool,
 }
 
 impl Default for CameraConfig {
@@ -110,6 +126,7 @@ impl Default for CameraConfig {
             mirror_horizontal: true,
             idle_search_fps: 6,
             idle_timeout_ms: 1500,
+            crowd_filter: false,
         }
     }
 }
@@ -181,6 +198,7 @@ pub struct GesturesConfig {
     pub swipe_vertical_action: SwipeVerticalAction,
     pub four_finger_swipe_horizontal_action: SwipeHorizontalAction,
     pub four_finger_swipe_vertical_action: SwipeVerticalAction,
+    pub linux_workspace_shortcut: LinuxWorkspaceShortcut,
 }
 
 impl Default for GesturesConfig {
@@ -204,6 +222,7 @@ impl Default for GesturesConfig {
             swipe_vertical_action: SwipeVerticalAction::Overview,
             four_finger_swipe_horizontal_action: SwipeHorizontalAction::VirtualDesktop,
             four_finger_swipe_vertical_action: SwipeVerticalAction::Overview,
+            linux_workspace_shortcut: LinuxWorkspaceShortcut::Auto,
         }
     }
 }
@@ -487,6 +506,10 @@ mod tests {
             SwipeVerticalAction::Overview
         );
         assert!(parsed.gestures.sync_touchpad_swipes);
+        assert_eq!(
+            parsed.gestures.linux_workspace_shortcut,
+            LinuxWorkspaceShortcut::Auto
+        );
         assert_eq!(parsed.general.toggle_hotkey, "Ctrl+Shift+Alt+A");
         assert_eq!(parsed.pointer.predictive_lead_ms, 15);
         assert_eq!(parsed.pointer.drag_hold_ms, 300);
@@ -653,5 +676,41 @@ swipe_vertical_action = "volume"
     fn rejects_unsupported_future_version() {
         let err = AppConfig::from_toml_str("version = 99\n").expect_err("future version must fail");
         assert!(matches!(err, ConfigError::UnsupportedVersion(99)));
+    }
+
+    #[test]
+    fn linux_workspace_shortcut_defaults_to_auto_and_round_trips() {
+        let legacy = AppConfig::from_toml_str("version = 1\n[gestures]\nenable_scroll = true\n")
+            .expect("legacy config without linux_workspace_shortcut");
+        assert_eq!(
+            legacy.gestures.linux_workspace_shortcut,
+            LinuxWorkspaceShortcut::Auto
+        );
+
+        let mut cfg = AppConfig::default();
+        cfg.gestures.linux_workspace_shortcut = LinuxWorkspaceShortcut::CtrlAltArrows;
+        let toml_str = cfg.to_toml_string().expect("serialize");
+        assert!(toml_str.contains("linux_workspace_shortcut = \"ctrl_alt_arrows\""));
+        assert_eq!(
+            AppConfig::from_toml_str(&toml_str).expect("round-trip"),
+            cfg
+        );
+    }
+
+    #[test]
+    fn crowd_filter_defaults_false_and_round_trips() {
+        let legacy = AppConfig::from_toml_str("version = 1\n[camera]\nmirror_horizontal = false\n")
+            .expect("legacy config without crowd_filter");
+        assert!(!legacy.camera.crowd_filter);
+
+        let mut cfg = AppConfig::default();
+        assert!(!cfg.camera.crowd_filter);
+        cfg.camera.crowd_filter = true;
+        let toml_str = cfg.to_toml_string().expect("serialize");
+        assert!(toml_str.contains("crowd_filter = true"));
+        assert_eq!(
+            AppConfig::from_toml_str(&toml_str).expect("round-trip"),
+            cfg
+        );
     }
 }

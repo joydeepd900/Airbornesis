@@ -231,10 +231,13 @@ fn draw_hero_cta_card(
     } else {
         "Pause Control →"
     };
-    let sub_copy = if telemetry.paused {
-        "Webcam off · 0% CPU"
-    } else {
-        "Active · Ctrl+Shift+Alt+A"
+    let sub_copy = match (telemetry.status, telemetry.paused) {
+        (RuntimeStatus::CameraError, true) => "Camera error · Click to retry",
+        (RuntimeStatus::CameraError, false) => "Reconnecting camera...",
+        (RuntimeStatus::ModelsMissing, _) => "Models missing · See notice",
+        (RuntimeStatus::VisionError, _) => "Vision error · See notice",
+        (_, true) => "Webcam off · 0% CPU",
+        (_, false) => "Active · Ctrl+Shift+Alt+A",
     };
 
     let desired = egui::vec2(width, CTA_CARD_H);
@@ -486,5 +489,65 @@ mod tests {
             has_models_missing_hud,
             "bottom-left HUD must label ModelsMissing as Models Missing even when paused=true"
         );
+    }
+
+    #[test]
+    fn live_hud_shows_reconnecting_and_retry_copy_for_camera_error() {
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(820.0, 520.0),
+            )),
+            ..Default::default()
+        };
+        let cfg = AppConfig::default();
+        let preview = PreviewCanvas::default();
+        let mut preview_enabled = true;
+
+        for (paused, expected_cta_sub, expected_stage) in [
+            (false, "Reconnecting camera...", "Reconnecting Camera..."),
+            (true, "Camera error · Click to retry", "Camera Unavailable"),
+        ] {
+            let snap = TelemetrySnapshot {
+                status: RuntimeStatus::CameraError,
+                status_detail: "Camera disconnected".to_string(),
+                paused,
+                ..TelemetrySnapshot::default()
+            };
+            let (bridge, _rx) = RuntimeBridge::new(snap.clone());
+            let mut out = egui::FullOutput::default();
+            for _ in 0..2 {
+                out.textures_delta.clear();
+                out = ctx.run_ui(raw.clone(), |ui| {
+                    let _ = show(
+                        ui,
+                        &cfg,
+                        &snap,
+                        &bridge,
+                        &preview,
+                        &mut preview_enabled,
+                        false,
+                    );
+                });
+            }
+            out.textures_delta.clear();
+            let texts: Vec<String> = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                texts.iter().any(|t| t == expected_cta_sub),
+                "expected CTA subcopy '{expected_cta_sub}', got {texts:?}"
+            );
+            assert!(
+                texts.iter().any(|t| t == expected_stage),
+                "expected stage heading '{expected_stage}', got {texts:?}"
+            );
+        }
     }
 }

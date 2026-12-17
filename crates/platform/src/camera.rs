@@ -105,6 +105,11 @@ impl LatestFrameMailbox {
         guard.latest = None;
     }
 
+    pub fn clear(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.latest = None;
+    }
+
     #[must_use]
     pub fn stats(&self) -> (u64, u64) {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());

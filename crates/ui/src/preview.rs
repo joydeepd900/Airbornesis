@@ -390,6 +390,7 @@ fn draw_empty_state(
             let title = match telemetry.status {
                 RuntimeStatus::ModelsMissing => "ONNX Models Missing",
                 RuntimeStatus::VisionError => "Vision Pipeline Error",
+                RuntimeStatus::CameraError if !telemetry.paused => "Reconnecting Camera...",
                 _ => "Camera Unavailable",
             };
             let dot_col = status_color(telemetry.status);

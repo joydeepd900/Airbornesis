@@ -1,5 +1,8 @@
 use std::fs::OpenOptions;
 use std::io::ErrorKind;
+use std::path::Path;
+use std::thread;
+use std::time::Duration;
 
 use airbornesis_core::{MouseButton, VirtualKey};
 use evdev::uinput::VirtualDevice;
@@ -14,13 +17,18 @@ use crate::input::{InputInjector, LegacyWheelAccumulator, UinputHealth, normaliz
 const BTN_LEFT_BIT: u8 = 1 << 0;
 const BTN_RIGHT_BIT: u8 = 1 << 1;
 const BTN_MIDDLE_BIT: u8 = 1 << 2;
+const MOD_META_BIT: u8 = 1 << 0;
+const MOD_CTRL_BIT: u8 = 1 << 1;
+const MOD_ALT_BIT: u8 = 1 << 2;
+const MOD_SHIFT_BIT: u8 = 1 << 3;
+const UDEV_RULE_PATH: &str = "/etc/udev/rules.d/99-airbornesis-uinput.rules";
 
 pub struct LinuxInputInjector {
     rel_device: VirtualDevice,
     abs_device: Option<VirtualDevice>,
     wheel_acc: LegacyWheelAccumulator,
     pressed_buttons: u8,
-    ctrl_held: bool,
+    held_modifiers: u8,
 }
 
 impl LinuxInputInjector {
@@ -42,6 +50,7 @@ impl LinuxInputInjector {
         keys.insert(KeyCode::KEY_LEFTALT);
         keys.insert(KeyCode::KEY_LEFTSHIFT);
         keys.insert(KeyCode::KEY_TAB);
+        keys.insert(KeyCode::KEY_ESC);
         keys.insert(KeyCode::KEY_LEFT);
         keys.insert(KeyCode::KEY_RIGHT);
         keys.insert(KeyCode::KEY_UP);
@@ -71,7 +80,7 @@ impl LinuxInputInjector {
             abs_device: None,
             wheel_acc: LegacyWheelAccumulator::default(),
             pressed_buttons: 0,
-            ctrl_held: false,
+            held_modifiers: 0,
         })
     }
 
@@ -220,21 +229,73 @@ impl InputInjector for LinuxInputInjector {
         if keys.is_empty() {
             return Ok(());
         }
-        let mut events = Vec::with_capacity(keys.len() * 2);
-        for &k in keys {
-            events.push(InputEvent::new(EventType::KEY.0, to_key_code(k).0, 1));
+        if keys.len() == 1 {
+            let k = keys[0];
+            let mod_mask = modifier_bit(k);
+            let code = to_key_code(k).0;
+            self.held_modifiers |= mod_mask;
+            self.emit_rel(&[InputEvent::new(EventType::KEY.0, code, 1)])?;
+            thread::sleep(Duration::from_millis(12));
+            let res = self.emit_rel(&[InputEvent::new(EventType::KEY.0, code, 0)]);
+            if res.is_ok() {
+                self.held_modifiers &= !mod_mask;
+            } else {
+                self.release_all();
+            }
+            return res;
         }
-        for &k in keys.iter().rev() {
-            events.push(InputEvent::new(EventType::KEY.0, to_key_code(k).0, 0));
+
+        let (prefix, last) = keys.split_at(keys.len() - 1);
+        let mut prefix_downs = Vec::with_capacity(prefix.len());
+        let mut prefix_ups = Vec::with_capacity(prefix.len());
+        let mut mod_mask = 0u8;
+        for &k in prefix {
+            mod_mask |= modifier_bit(k);
+            prefix_downs.push(InputEvent::new(EventType::KEY.0, to_key_code(k).0, 1));
         }
-        self.emit_rel(&events)
+        for &k in prefix.iter().rev() {
+            prefix_ups.push(InputEvent::new(EventType::KEY.0, to_key_code(k).0, 0));
+        }
+        let trigger_mask = modifier_bit(last[0]);
+        let trigger_code = to_key_code(last[0]).0;
+        let all_mask = mod_mask | trigger_mask;
+
+        // Latch modifiers in their own SYN_REPORT before pressing the trigger key so
+        // Wayland compositors (Mutter/KWin) and XKB never race Super/Ctrl/Alt with the trigger.
+        self.held_modifiers |= all_mask;
+        if let Err(err) = self.emit_rel(&prefix_downs) {
+            self.release_all();
+            return Err(err);
+        }
+        thread::sleep(Duration::from_millis(6));
+
+        if let Err(err) = self.emit_rel(&[InputEvent::new(EventType::KEY.0, trigger_code, 1)]) {
+            self.release_all();
+            return Err(err);
+        }
+        thread::sleep(Duration::from_millis(18));
+
+        if let Err(err) = self.emit_rel(&[InputEvent::new(EventType::KEY.0, trigger_code, 0)]) {
+            self.release_all();
+            return Err(err);
+        }
+        self.held_modifiers &= !trigger_mask;
+        thread::sleep(Duration::from_millis(6));
+
+        let res = self.emit_rel(&prefix_ups);
+        if res.is_ok() {
+            self.held_modifiers &= !mod_mask;
+        } else {
+            self.release_all();
+        }
+        res
     }
 
     fn zoom_wheel(&mut self, delta_hi_res: i32) -> Result<(), PlatformError> {
         if delta_hi_res == 0 {
             return Ok(());
         }
-        self.ctrl_held = true;
+        self.held_modifiers |= MOD_CTRL_BIT;
         let (_, legacy_y) = self.wheel_acc.push(0, delta_hi_res);
         let mut events = Vec::with_capacity(4);
         events.push(InputEvent::new(
@@ -260,36 +321,54 @@ impl InputInjector for LinuxInputInjector {
             0,
         ));
         let res = self.emit_rel(&events);
-        self.ctrl_held = false;
+        if res.is_ok() {
+            self.held_modifiers &= !MOD_CTRL_BIT;
+        }
         res
     }
 
     fn release_all(&mut self) {
-        let mut events = [InputEvent::new(0, 0, 0); 4];
+        let mut events = [InputEvent::new(0, 0, 0); 7];
         let mut count = 0usize;
 
-        if (self.pressed_buttons & BTN_LEFT_BIT) != 0 {
-            events[count] = InputEvent::new(EventType::KEY.0, KeyCode::BTN_LEFT.0, 0);
-            count += 1;
+        for (bit, btn) in [
+            (BTN_LEFT_BIT, KeyCode::BTN_LEFT),
+            (BTN_RIGHT_BIT, KeyCode::BTN_RIGHT),
+            (BTN_MIDDLE_BIT, KeyCode::BTN_MIDDLE),
+        ] {
+            if (self.pressed_buttons & bit) != 0 {
+                events[count] = InputEvent::new(EventType::KEY.0, btn.0, 0);
+                count += 1;
+            }
         }
-        if (self.pressed_buttons & BTN_RIGHT_BIT) != 0 {
-            events[count] = InputEvent::new(EventType::KEY.0, KeyCode::BTN_RIGHT.0, 0);
-            count += 1;
-        }
-        if (self.pressed_buttons & BTN_MIDDLE_BIT) != 0 {
-            events[count] = InputEvent::new(EventType::KEY.0, KeyCode::BTN_MIDDLE.0, 0);
-            count += 1;
-        }
-        if self.ctrl_held {
-            events[count] = InputEvent::new(EventType::KEY.0, KeyCode::KEY_LEFTCTRL.0, 0);
-            count += 1;
+        for (bit, code) in [
+            (MOD_META_BIT, KeyCode::KEY_LEFTMETA),
+            (MOD_CTRL_BIT, KeyCode::KEY_LEFTCTRL),
+            (MOD_ALT_BIT, KeyCode::KEY_LEFTALT),
+            (MOD_SHIFT_BIT, KeyCode::KEY_LEFTSHIFT),
+        ] {
+            if (self.held_modifiers & bit) != 0 {
+                events[count] = InputEvent::new(EventType::KEY.0, code.0, 0);
+                count += 1;
+            }
         }
 
         self.pressed_buttons = 0;
-        self.ctrl_held = false;
+        self.held_modifiers = 0;
         self.wheel_acc.reset();
         let _ = self.emit_rel(&events[..count]);
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinuxUinputDiagnostics {
+    pub health: UinputHealth,
+    pub udev_rule_present: bool,
+    pub username: Option<String>,
+    pub user_in_input_etc_group: Option<bool>,
+    pub process_has_input_gid: Option<bool>,
+    pub user_in_video_etc_group: Option<bool>,
+    pub process_has_video_gid: Option<bool>,
 }
 
 pub fn probe_uinput_health() -> UinputHealth {
@@ -301,6 +380,91 @@ pub fn probe_uinput_health() -> UinputHealth {
         Ok(_) => UinputHealth::Available,
         Err(err) if err.kind() == ErrorKind::PermissionDenied => UinputHealth::PermissionDenied,
         Err(_) => UinputHealth::MissingDevice,
+    }
+}
+
+#[must_use]
+pub fn probe_uinput_diagnostics() -> LinuxUinputDiagnostics {
+    let health = probe_uinput_health();
+    let udev_rule_present = Path::new(UDEV_RULE_PATH).is_file();
+    let username = std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let group_text = std::fs::read_to_string("/etc/group").ok();
+    let status_text = std::fs::read_to_string("/proc/self/status").ok();
+
+    let (
+        user_in_input_etc_group,
+        process_has_input_gid,
+        user_in_video_etc_group,
+        process_has_video_gid,
+    ) = match (group_text.as_deref(), status_text.as_deref()) {
+        (Some(grp), Some(st)) => parse_linux_group_membership(grp, st, username.as_deref()),
+        _ => (None, None, None, None),
+    };
+
+    LinuxUinputDiagnostics {
+        health,
+        udev_rule_present,
+        username,
+        user_in_input_etc_group,
+        process_has_input_gid,
+        user_in_video_etc_group,
+        process_has_video_gid,
+    }
+}
+
+fn parse_linux_group_membership(
+    group_text: &str,
+    status_text: &str,
+    username: Option<&str>,
+) -> (Option<bool>, Option<bool>, Option<bool>, Option<bool>) {
+    let proc_gids: Vec<u32> = status_text
+        .lines()
+        .find_map(|line| line.strip_prefix("Groups:"))
+        .map(|rest| {
+            rest.split_whitespace()
+                .filter_map(|tok| tok.parse::<u32>().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let primary_gid: Option<u32> = status_text
+        .lines()
+        .find_map(|line| line.strip_prefix("Gid:"))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|tok| tok.parse::<u32>().ok());
+
+    let check_group = |target: &str| -> (Option<bool>, Option<bool>) {
+        let Some(line) = group_text
+            .lines()
+            .find(|l| l.split(':').next() == Some(target))
+        else {
+            return (None, None);
+        };
+        let mut parts = line.split(':');
+        let _name = parts.next();
+        let _pw = parts.next();
+        let gid = parts.next().and_then(|g| g.trim().parse::<u32>().ok());
+        let members = parts.next().unwrap_or("");
+        let in_etc = username.map(|u| members.split(',').any(|m| m.trim() == u));
+        let in_proc = gid.map(|g| proc_gids.contains(&g) || primary_gid == Some(g));
+        (in_etc, in_proc)
+    };
+
+    let (in_input_etc, in_input_proc) = check_group("input");
+    let (in_video_etc, in_video_proc) = check_group("video");
+    (in_input_etc, in_input_proc, in_video_etc, in_video_proc)
+}
+
+fn modifier_bit(key: VirtualKey) -> u8 {
+    match key {
+        VirtualKey::Meta => MOD_META_BIT,
+        VirtualKey::Ctrl => MOD_CTRL_BIT,
+        VirtualKey::Alt => MOD_ALT_BIT,
+        VirtualKey::Shift => MOD_SHIFT_BIT,
+        _ => 0,
     }
 }
 
@@ -335,6 +499,7 @@ fn to_key_code(key: VirtualKey) -> KeyCode {
         VirtualKey::Alt => KeyCode::KEY_LEFTALT,
         VirtualKey::Shift => KeyCode::KEY_LEFTSHIFT,
         VirtualKey::Tab => KeyCode::KEY_TAB,
+        VirtualKey::Escape => KeyCode::KEY_ESC,
         VirtualKey::Left => KeyCode::KEY_LEFT,
         VirtualKey::Right => KeyCode::KEY_RIGHT,
         VirtualKey::Up => KeyCode::KEY_UP,
@@ -348,5 +513,37 @@ fn to_key_code(key: VirtualKey) -> KeyCode {
         VirtualKey::VolumeDown => KeyCode::KEY_VOLUMEDOWN,
         VirtualKey::MediaNext => KeyCode::KEY_NEXTSONG,
         VirtualKey::MediaPrev => KeyCode::KEY_PREVIOUSSONG,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_group_membership_detects_active_and_pending_relogin_states() {
+        let group_file = "video:x:39:ollama,joy\ninput:x:104:joy\n";
+        let status_active =
+            "Name:\tAirbornesis\nGid:\t1000\t1000\t1000\t1000\nGroups:\t39 104 1000\n";
+        assert_eq!(
+            parse_linux_group_membership(group_file, status_active, Some("joy")),
+            (Some(true), Some(true), Some(true), Some(true))
+        );
+
+        let status_pending_relogin =
+            "Name:\tAirbornesis\nGid:\t1000\t1000\t1000\t1000\nGroups:\t1000\n";
+        assert_eq!(
+            parse_linux_group_membership(group_file, status_pending_relogin, Some("joy")),
+            (Some(true), Some(false), Some(true), Some(false))
+        );
+    }
+
+    #[test]
+    fn linux_modifier_bit_tracks_all_combo_modifiers() {
+        assert_eq!(modifier_bit(VirtualKey::Meta), MOD_META_BIT);
+        assert_eq!(modifier_bit(VirtualKey::Ctrl), MOD_CTRL_BIT);
+        assert_eq!(modifier_bit(VirtualKey::Alt), MOD_ALT_BIT);
+        assert_eq!(modifier_bit(VirtualKey::Shift), MOD_SHIFT_BIT);
+        assert_eq!(modifier_bit(VirtualKey::PageDown), 0);
     }
 }

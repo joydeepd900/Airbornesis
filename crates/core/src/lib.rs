@@ -24,8 +24,8 @@ pub use bridge::{
 };
 pub use config::{
     AppConfig, CURRENT_CONFIG_VERSION, CameraConfig, ComputeConfig, ComputeProvider, ConfigError,
-    GeneralConfig, GesturesConfig, PointerConfig, PointerMode, SwipeHorizontalAction,
-    SwipeVerticalAction,
+    GeneralConfig, GesturesConfig, LinuxWorkspaceShortcut, PointerConfig, PointerMode,
+    SwipeHorizontalAction, SwipeVerticalAction,
 };
 pub use filter::{OneEuroFilter2D, OneEuroParams, PointerFilter, ScalarOneEuroFilter};
 pub use gesture_fsm::{

@@ -12,7 +12,7 @@ use airbornesis_core::{
 use airbornesis_platform::{
     CameraFactory, CameraSource, GlobalHotkeyGuard, InputInjector, LatestFrameMailbox,
     NokhwaCameraFactory, PlatformError, UinputHealth, check_uinput_health, create_input_injector,
-    dispatch_actions, enumerate_cameras, read_touchpad_swipe_setting,
+    dispatch_actions_with_workspace_shortcut, enumerate_cameras, read_touchpad_swipe_setting,
 };
 use airbornesis_vision::{VisionError, VisionOutput, VisionPipeline, available_providers};
 
@@ -88,6 +88,27 @@ pub type InjectorFactory =
     Box<dyn Fn() -> Result<Box<dyn InputInjector>, PlatformError> + Send + Sync>;
 pub type TouchpadSyncReader = Box<dyn Fn() -> TouchpadSwipeSyncStatus + Send + Sync>;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CameraRetryPolicy {
+    pub retry_delays: Vec<Duration>,
+    pub max_consecutive_frame_errors: u32,
+}
+
+impl Default for CameraRetryPolicy {
+    fn default() -> Self {
+        Self {
+            retry_delays: vec![
+                Duration::from_millis(500),
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+                Duration::from_secs(4),
+                Duration::from_secs(8),
+            ],
+            max_consecutive_frame_errors: 3,
+        }
+    }
+}
+
 pub struct RuntimeDeps {
     pub camera_factory: Box<dyn CameraFactory>,
     pub vision_loader: VisionLoader,
@@ -95,6 +116,7 @@ pub struct RuntimeDeps {
     pub touchpad_sync_reader: TouchpadSyncReader,
     pub skip_camera_enumeration: bool,
     pub enable_global_hotkey: bool,
+    pub camera_retry: CameraRetryPolicy,
 }
 
 impl RuntimeDeps {
@@ -110,6 +132,7 @@ impl RuntimeDeps {
             touchpad_sync_reader: Box::new(read_touchpad_swipe_setting),
             skip_camera_enumeration: false,
             enable_global_hotkey: true,
+            camera_retry: CameraRetryPolicy::default(),
         }
     }
 }
@@ -183,6 +206,8 @@ impl ControllerRuntime {
         let (bridge, cmd_rx) = RuntimeBridge::new(initial_telemetry);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let pause_flag = Arc::new(AtomicBool::new(initial_config.general.start_paused));
+        let vision_blocked = Arc::new(AtomicBool::new(false));
+        let cam_reset_pending = Arc::new(AtomicBool::new(false));
         let pause_wake = Arc::new((Mutex::new(()), Condvar::new()));
         let mailbox = Arc::new(LatestFrameMailbox::new());
         let cam_params = Arc::new(Mutex::new(CameraParams::from_config(&initial_config)));
@@ -202,9 +227,13 @@ impl ControllerRuntime {
 
         let cam_thread = {
             let camera_factory = deps.camera_factory;
+            let retry_policy = deps.camera_retry;
+            let skip_enum = deps.skip_camera_enumeration;
             let bridge = bridge.clone();
             let stop_flag = Arc::clone(&stop_flag);
             let pause_flag = Arc::clone(&pause_flag);
+            let vision_blocked = Arc::clone(&vision_blocked);
+            let cam_reset_pending = Arc::clone(&cam_reset_pending);
             let pause_wake = Arc::clone(&pause_wake);
             let mailbox = Arc::clone(&mailbox);
             let cam_params = Arc::clone(&cam_params);
@@ -216,9 +245,13 @@ impl ControllerRuntime {
                 .spawn(move || {
                     run_camera_loop(CameraArgs {
                         camera_factory,
+                        retry_policy,
+                        skip_camera_enumeration: skip_enum,
                         bridge,
                         stop_flag,
                         pause_flag,
+                        vision_blocked,
+                        cam_reset_pending,
                         pause_wake,
                         mailbox,
                         injector: cam_injector,
@@ -236,6 +269,8 @@ impl ControllerRuntime {
             let bridge = bridge.clone();
             let stop_flag = Arc::clone(&stop_flag);
             let pause_flag = Arc::clone(&pause_flag);
+            let vision_blocked = Arc::clone(&vision_blocked);
+            let cam_reset_pending = Arc::clone(&cam_reset_pending);
             let pause_wake = Arc::clone(&pause_wake);
             let mailbox = Arc::clone(&mailbox);
             let injector = Arc::clone(&injector);
@@ -254,6 +289,8 @@ impl ControllerRuntime {
                         cmd_rx,
                         stop_flag,
                         pause_flag,
+                        vision_blocked,
+                        cam_reset_pending,
                         pause_wake,
                         mailbox,
                         injector,
@@ -337,6 +374,8 @@ struct WorkerArgs {
     cmd_rx: std::sync::mpsc::Receiver<ControlCommand>,
     stop_flag: Arc<AtomicBool>,
     pause_flag: Arc<AtomicBool>,
+    vision_blocked: Arc<AtomicBool>,
+    cam_reset_pending: Arc<AtomicBool>,
     pause_wake: Arc<(Mutex<()>, Condvar)>,
     mailbox: Arc<LatestFrameMailbox>,
     injector: Arc<Mutex<Box<dyn InputInjector>>>,
@@ -346,9 +385,13 @@ struct WorkerArgs {
 
 struct CameraArgs {
     camera_factory: Box<dyn CameraFactory>,
+    retry_policy: CameraRetryPolicy,
+    skip_camera_enumeration: bool,
     bridge: RuntimeBridge,
     stop_flag: Arc<AtomicBool>,
     pause_flag: Arc<AtomicBool>,
+    vision_blocked: Arc<AtomicBool>,
+    cam_reset_pending: Arc<AtomicBool>,
     pause_wake: Arc<(Mutex<()>, Condvar)>,
     mailbox: Arc<LatestFrameMailbox>,
     injector: Arc<SharedInjector>,
@@ -359,9 +402,13 @@ struct CameraArgs {
 fn run_camera_loop(args: CameraArgs) {
     let CameraArgs {
         camera_factory,
+        retry_policy,
+        skip_camera_enumeration,
         bridge,
         stop_flag,
         pause_flag,
+        vision_blocked,
+        cam_reset_pending,
         pause_wake,
         mailbox,
         injector,
@@ -370,56 +417,252 @@ fn run_camera_loop(args: CameraArgs) {
     } = args;
     let mut source: Box<dyn CameraSource> = camera_factory.create();
     let mut active_gen = cam_generation.load(Ordering::Acquire);
+    let mut retry_attempt: usize = 0;
+    let mut consecutive_frame_errors: u32 = 0;
+    let mut in_recovery = false;
+    let max_frame_errors = retry_policy.max_consecutive_frame_errors.max(1);
 
     while !stop_flag.load(Ordering::Acquire) {
-        if pause_flag.load(Ordering::Acquire) {
+        if pause_flag.load(Ordering::Acquire) || vision_blocked.load(Ordering::Acquire) {
             if source.is_running() {
                 source.stop();
             }
+            retry_attempt = 0;
+            consecutive_frame_errors = 0;
+            in_recovery = false;
             let (lock, cv) = &*pause_wake;
             let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if !stop_flag.load(Ordering::Acquire) && pause_flag.load(Ordering::Acquire) {
+            if !stop_flag.load(Ordering::Acquire)
+                && (pause_flag.load(Ordering::Acquire) || vision_blocked.load(Ordering::Acquire))
+            {
                 let _ = cv.wait_timeout(guard, Duration::from_millis(100));
             }
             continue;
         }
 
         let current_gen = cam_generation.load(Ordering::Acquire);
-        if source.is_running() && current_gen != active_gen {
-            source.stop();
+        if current_gen != active_gen {
+            if source.is_running() {
+                source.stop();
+            }
+            active_gen = current_gen;
+            retry_attempt = 0;
+            consecutive_frame_errors = 0;
         }
-        active_gen = current_gen;
 
         if !source.is_running() {
             let params = *cam_params.lock().unwrap_or_else(|e| e.into_inner());
             if let Err(err) =
                 source.start(params.device_index, params.width, params.height, params.fps)
             {
-                handle_camera_failure(&pause_flag, &mailbox, &injector, &bridge, err.to_string());
+                in_recovery = true;
+                handle_camera_retry_or_exhaust(
+                    CameraRetryContext {
+                        policy: &retry_policy,
+                        skip_camera_enumeration,
+                        pause_flag: &pause_flag,
+                        vision_blocked: &vision_blocked,
+                        stop_flag: &stop_flag,
+                        pause_wake: &pause_wake,
+                        mailbox: &mailbox,
+                        injector: &injector,
+                        bridge: &bridge,
+                        cam_generation: &cam_generation,
+                        cam_reset_pending: &cam_reset_pending,
+                    },
+                    &mut active_gen,
+                    &mut retry_attempt,
+                    &err.to_string(),
+                );
                 continue;
             }
+            consecutive_frame_errors = 0;
         }
 
         match source.next_frame() {
             Ok(frame) => {
-                if !pause_flag.load(Ordering::Acquire) && !stop_flag.load(Ordering::Acquire) {
+                consecutive_frame_errors = 0;
+                retry_attempt = 0;
+                if in_recovery {
+                    in_recovery = false;
+                    cam_reset_pending.store(true, Ordering::Release);
+                    if !vision_blocked.load(Ordering::Acquire)
+                        && !pause_flag.load(Ordering::Acquire)
+                    {
+                        let refreshed = if skip_camera_enumeration {
+                            None
+                        } else {
+                            Some(collect_cameras())
+                        };
+                        bridge.update_telemetry(|t| {
+                            if let Some(cams) = refreshed {
+                                t.cameras = cams;
+                            }
+                            t.status = RuntimeStatus::Standby;
+                            t.status_detail = "Camera reconnected; waiting for hand".to_string();
+                            t.tracking_mode_label = "Searching".to_string();
+                            t.paused = false;
+                        });
+                    }
+                }
+                if !pause_flag.load(Ordering::Acquire)
+                    && !vision_blocked.load(Ordering::Acquire)
+                    && !stop_flag.load(Ordering::Acquire)
+                {
                     mailbox.publish(frame);
                 }
             }
             Err(err) => {
+                consecutive_frame_errors = consecutive_frame_errors.saturating_add(1);
+                if consecutive_frame_errors < max_frame_errors {
+                    if consecutive_frame_errors >= 2 {
+                        injector
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .release_all();
+                        cam_reset_pending.store(true, Ordering::Release);
+                    }
+                    continue;
+                }
                 source.stop();
-                handle_camera_failure(
-                    &pause_flag,
-                    &mailbox,
-                    &injector,
-                    &bridge,
-                    format!("Camera disconnected/error (paused): {err}"),
+                consecutive_frame_errors = 0;
+                in_recovery = true;
+                handle_camera_retry_or_exhaust(
+                    CameraRetryContext {
+                        policy: &retry_policy,
+                        skip_camera_enumeration,
+                        pause_flag: &pause_flag,
+                        vision_blocked: &vision_blocked,
+                        stop_flag: &stop_flag,
+                        pause_wake: &pause_wake,
+                        mailbox: &mailbox,
+                        injector: &injector,
+                        bridge: &bridge,
+                        cam_generation: &cam_generation,
+                        cam_reset_pending: &cam_reset_pending,
+                    },
+                    &mut active_gen,
+                    &mut retry_attempt,
+                    &err.to_string(),
                 );
             }
         }
     }
 
     source.stop();
+}
+
+struct CameraRetryContext<'a> {
+    policy: &'a CameraRetryPolicy,
+    skip_camera_enumeration: bool,
+    pause_flag: &'a AtomicBool,
+    vision_blocked: &'a AtomicBool,
+    stop_flag: &'a AtomicBool,
+    pause_wake: &'a (Mutex<()>, Condvar),
+    mailbox: &'a LatestFrameMailbox,
+    injector: &'a SharedInjector,
+    bridge: &'a RuntimeBridge,
+    cam_generation: &'a AtomicU64,
+    cam_reset_pending: &'a AtomicBool,
+}
+
+fn handle_camera_retry_or_exhaust(
+    ctx: CameraRetryContext<'_>,
+    active_gen: &mut u64,
+    retry_attempt: &mut usize,
+    err_detail: &str,
+) {
+    ctx.injector
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .release_all();
+    ctx.cam_reset_pending.store(true, Ordering::Release);
+
+    if ctx.stop_flag.load(Ordering::Acquire)
+        || ctx.pause_flag.load(Ordering::Acquire)
+        || ctx.vision_blocked.load(Ordering::Acquire)
+    {
+        return;
+    }
+
+    let refreshed_cameras = if *retry_attempt == 0 && !ctx.skip_camera_enumeration {
+        Some(collect_cameras())
+    } else {
+        None
+    };
+
+    let total_retries = ctx.policy.retry_delays.len();
+    if *retry_attempt < total_retries {
+        let delay = ctx.policy.retry_delays[*retry_attempt];
+        *retry_attempt += 1;
+        let attempt_num = *retry_attempt;
+        ctx.mailbox.clear();
+        ctx.bridge.update_telemetry(|t| {
+            if let Some(cams) = refreshed_cameras {
+                t.cameras = cams;
+            }
+            t.status = RuntimeStatus::CameraError;
+            t.paused = false;
+            t.tracking_mode_label = "Reconnecting".to_string();
+            t.status_detail = format!(
+                "Camera disconnected/unavailable: {err_detail}. Retrying ({attempt_num}/{total_retries} in {:.1}s)...",
+                delay.as_secs_f32()
+            );
+            clear_active_pose(t);
+        });
+
+        let wait_start = Instant::now();
+        let (lock, cv) = ctx.pause_wake;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while wait_start.elapsed() < delay {
+            if ctx.stop_flag.load(Ordering::Acquire)
+                || ctx.pause_flag.load(Ordering::Acquire)
+                || ctx.vision_blocked.load(Ordering::Acquire)
+            {
+                return;
+            }
+            let current_gen = ctx.cam_generation.load(Ordering::Acquire);
+            if current_gen != *active_gen {
+                *active_gen = current_gen;
+                *retry_attempt = 0;
+                return;
+            }
+            let remaining = delay.saturating_sub(wait_start.elapsed());
+            if remaining.is_zero() {
+                break;
+            }
+            let (next_guard, wait_res) = cv
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next_guard;
+            if wait_res.timed_out() {
+                break;
+            }
+        }
+        return;
+    }
+
+    let exhausted_msg = if total_retries == 0 {
+        format!("Camera disconnected/error (paused): {err_detail}")
+    } else {
+        format!(
+            "Camera unavailable after {total_retries} retries: {err_detail}. Reconnect camera or select another device in Camera tab, then click Resume."
+        )
+    };
+    handle_camera_failure(
+        ctx.pause_flag,
+        ctx.mailbox,
+        ctx.injector,
+        ctx.bridge,
+        exhausted_msg,
+    );
+    if !ctx.skip_camera_enumeration {
+        let cams = collect_cameras();
+        ctx.bridge.update_telemetry(|t| {
+            t.cameras = cams;
+        });
+    }
+    *retry_attempt = 0;
 }
 
 fn clear_active_pose(t: &mut TelemetrySnapshot) {
@@ -458,6 +701,8 @@ struct WorkerState {
     core: CorePipeline,
     bridge: RuntimeBridge,
     pause_flag: Arc<AtomicBool>,
+    vision_blocked: Arc<AtomicBool>,
+    cam_reset_pending: Arc<AtomicBool>,
     pause_wake: Arc<(Mutex<()>, Condvar)>,
     mailbox: Arc<LatestFrameMailbox>,
     injector: Arc<Mutex<Box<dyn InputInjector>>>,
@@ -480,6 +725,9 @@ impl WorkerState {
     }
 
     fn apply_pause(&mut self, paused: bool) {
+        if !paused && (self.vision.is_none() || self.vision_blocked.load(Ordering::Acquire)) {
+            return;
+        }
         self.pause_flag.store(paused, Ordering::Release);
         if paused {
             self.mailbox.close();
@@ -526,6 +774,8 @@ fn run_worker_loop(args: WorkerArgs) {
         cmd_rx,
         stop_flag,
         pause_flag,
+        vision_blocked,
+        cam_reset_pending,
         pause_wake,
         mailbox,
         injector,
@@ -533,7 +783,15 @@ fn run_worker_loop(args: WorkerArgs) {
         cam_generation,
     } = args;
 
-    let vision = load_vision_safe(&*vision_loader, &initial_config, &bridge, &pause_flag);
+    let vision = load_vision_safe(
+        &*vision_loader,
+        &initial_config,
+        &bridge,
+        &pause_flag,
+        &vision_blocked,
+        &mailbox,
+        &pause_wake,
+    );
     let effective_initial = effective_core_config(&initial_config, &initial_touchpad_sync);
     let core = CorePipeline::new(effective_initial);
     let mut state = WorkerState {
@@ -543,6 +801,8 @@ fn run_worker_loop(args: WorkerArgs) {
         core,
         bridge,
         pause_flag,
+        vision_blocked,
+        cam_reset_pending,
         pause_wake,
         mailbox,
         injector,
@@ -588,6 +848,15 @@ fn run_worker_loop(args: WorkerArgs) {
                         *state.cam_params.lock().unwrap_or_else(|e| e.into_inner()) =
                             CameraParams::from_config(&next_cfg);
                         state.cam_generation.fetch_add(1, Ordering::AcqRel);
+                        let was_cam_error =
+                            state.bridge.snapshot().status == RuntimeStatus::CameraError;
+                        if was_cam_error && state.vision.is_some() {
+                            state.apply_pause(false);
+                        } else {
+                            let (lock, cv) = &*state.pause_wake;
+                            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            cv.notify_all();
+                        }
                     }
                     if compute_changed {
                         if let Some(ref mut vis) = state.vision {
@@ -596,11 +865,19 @@ fn run_worker_loop(args: WorkerArgs) {
                                     apply_vision_ready(
                                         &state.bridge,
                                         &state.pause_flag,
+                                        &state.vision_blocked,
                                         vis.active_provider_name().to_string(),
                                     );
                                 }
                                 Err(err) => {
-                                    apply_vision_error(&state.bridge, &state.pause_flag, err);
+                                    apply_vision_error(
+                                        &state.bridge,
+                                        &state.pause_flag,
+                                        &state.vision_blocked,
+                                        &state.mailbox,
+                                        &state.pause_wake,
+                                        err,
+                                    );
                                 }
                             }
                         } else {
@@ -609,6 +886,9 @@ fn run_worker_loop(args: WorkerArgs) {
                                 &next_cfg,
                                 &state.bridge,
                                 &state.pause_flag,
+                                &state.vision_blocked,
+                                &state.mailbox,
+                                &state.pause_wake,
                             );
                         }
                     }
@@ -689,6 +969,17 @@ fn run_worker_loop(args: WorkerArgs) {
             continue;
         };
 
+        if state.cam_reset_pending.swap(false, Ordering::AcqRel) {
+            let _ = state.core.on_pause();
+            state
+                .injector
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .release_all();
+            vis.reset_tracking();
+            state.prev_frame_at = None;
+        }
+
         let Some(frame) = state.mailbox.take_wait(Duration::from_millis(50)) else {
             continue;
         };
@@ -721,7 +1012,11 @@ fn run_worker_loop(args: WorkerArgs) {
 
         if !state.bridge.is_sandbox_mode() && !batch.is_empty() {
             let mut inj = state.injector.lock().unwrap_or_else(|e| e.into_inner());
-            if let Err(err) = dispatch_actions(&mut **inj, &batch) {
+            if let Err(err) = dispatch_actions_with_workspace_shortcut(
+                &mut **inj,
+                &batch,
+                state.core.config().gestures.linux_workspace_shortcut,
+            ) {
                 inj.release_all();
                 state.bridge.update_telemetry(|t| {
                     t.status_detail = format!("Input dispatch warning: {err}");
@@ -819,21 +1114,30 @@ fn load_vision_safe(
     config: &AppConfig,
     bridge: &RuntimeBridge,
     pause_flag: &AtomicBool,
+    vision_blocked: &AtomicBool,
+    mailbox: &LatestFrameMailbox,
+    pause_wake: &(Mutex<()>, Condvar),
 ) -> Option<Box<dyn FrameVisionProcessor>> {
     match loader(config) {
         Ok(proc) => {
             let ep = proc.active_provider_name().to_string();
-            apply_vision_ready(bridge, pause_flag, ep);
+            apply_vision_ready(bridge, pause_flag, vision_blocked, ep);
             Some(proc)
         }
         Err(err) => {
-            apply_vision_error(bridge, pause_flag, err);
+            apply_vision_error(bridge, pause_flag, vision_blocked, mailbox, pause_wake, err);
             None
         }
     }
 }
 
-fn apply_vision_ready(bridge: &RuntimeBridge, pause_flag: &AtomicBool, ep: String) {
+fn apply_vision_ready(
+    bridge: &RuntimeBridge,
+    pause_flag: &AtomicBool,
+    vision_blocked: &AtomicBool,
+    ep: String,
+) {
+    vision_blocked.store(false, Ordering::Release);
     let paused_now = pause_flag.load(Ordering::Acquire);
     bridge.update_telemetry(|t| {
         t.active_provider = ep;
@@ -856,9 +1160,18 @@ fn apply_vision_ready(bridge: &RuntimeBridge, pause_flag: &AtomicBool, ep: Strin
     });
 }
 
-fn apply_vision_error(bridge: &RuntimeBridge, pause_flag: &AtomicBool, err: VisionError) {
+fn apply_vision_error(
+    bridge: &RuntimeBridge,
+    pause_flag: &AtomicBool,
+    vision_blocked: &AtomicBool,
+    mailbox: &LatestFrameMailbox,
+    pause_wake: &(Mutex<()>, Condvar),
+    err: VisionError,
+) {
     let is_missing = matches!(err, VisionError::ModelsMissing { .. });
+    vision_blocked.store(true, Ordering::Release);
     pause_flag.store(true, Ordering::Release);
+    mailbox.close();
     bridge.update_telemetry(|t| {
         t.status = if is_missing {
             RuntimeStatus::ModelsMissing
@@ -874,6 +1187,9 @@ fn apply_vision_error(bridge: &RuntimeBridge, pause_flag: &AtomicBool, err: Visi
         };
         clear_active_pose(t);
     });
+    let (lock, cv) = pause_wake;
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    cv.notify_all();
 }
 
 fn register_panic_release_hook(injector: &Arc<Mutex<Box<dyn InputInjector>>>) {
@@ -997,16 +1313,32 @@ mod tests {
     struct FakeCamera {
         running: bool,
         seq: u64,
+        fail_start: Arc<AtomicBool>,
         fail_next: Arc<AtomicBool>,
+        transient_fails_remaining: Arc<AtomicUsize>,
+        start_attempts: Arc<AtomicUsize>,
         stop_count: Arc<AtomicUsize>,
     }
 
     impl CameraSource for FakeCamera {
         fn start(&mut self, _: u32, _: u32, _: u32, _: u32) -> Result<(), PlatformError> {
+            self.start_attempts.fetch_add(1, Ordering::Relaxed);
+            if self.fail_start.load(Ordering::Acquire) {
+                return Err(PlatformError::CameraOpen("camera busy or unplugged".into()));
+            }
             self.running = true;
             Ok(())
         }
         fn next_frame(&mut self) -> Result<RawFrame, PlatformError> {
+            let rem = self.transient_fails_remaining.load(Ordering::Acquire);
+            if rem > 0
+                && self
+                    .transient_fails_remaining
+                    .compare_exchange(rem, rem - 1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                return Err(PlatformError::CameraCapture("transient jpeg error".into()));
+            }
             if self.fail_next.load(Ordering::Acquire) {
                 return Err(PlatformError::CameraCapture("unplugged".into()));
             }
@@ -1032,7 +1364,10 @@ mod tests {
     }
 
     struct FakeCameraFactory {
+        fail_start: Arc<AtomicBool>,
         fail_next: Arc<AtomicBool>,
+        transient_fails_remaining: Arc<AtomicUsize>,
+        start_attempts: Arc<AtomicUsize>,
         stop_count: Arc<AtomicUsize>,
     }
 
@@ -1041,7 +1376,10 @@ mod tests {
             Box::new(FakeCamera {
                 running: false,
                 seq: 0,
+                fail_start: Arc::clone(&self.fail_start),
                 fail_next: Arc::clone(&self.fail_next),
+                transient_fails_remaining: Arc::clone(&self.transient_fails_remaining),
+                start_attempts: Arc::clone(&self.start_attempts),
                 stop_count: Arc::clone(&self.stop_count),
             })
         }
@@ -1118,14 +1456,21 @@ mod tests {
         }
     }
 
-    fn fake_deps(
+    fn fake_deps_with_retry(
+        fail_start: Arc<AtomicBool>,
         fail_cam: Arc<AtomicBool>,
+        transient_fails: Arc<AtomicUsize>,
+        start_attempts: Arc<AtomicUsize>,
         stop_count: Arc<AtomicUsize>,
         inj_stats: Arc<InjectorStats>,
+        camera_retry: CameraRetryPolicy,
     ) -> RuntimeDeps {
         RuntimeDeps {
             camera_factory: Box::new(FakeCameraFactory {
+                fail_start,
                 fail_next: fail_cam,
+                transient_fails_remaining: transient_fails,
+                start_attempts,
                 stop_count,
             }),
             vision_loader: Box::new(|_| {
@@ -1142,7 +1487,27 @@ mod tests {
             touchpad_sync_reader: Box::new(TouchpadSwipeSyncStatus::default),
             skip_camera_enumeration: true,
             enable_global_hotkey: false,
+            camera_retry,
         }
+    }
+
+    fn fake_deps(
+        fail_cam: Arc<AtomicBool>,
+        stop_count: Arc<AtomicUsize>,
+        inj_stats: Arc<InjectorStats>,
+    ) -> RuntimeDeps {
+        fake_deps_with_retry(
+            Arc::new(AtomicBool::new(false)),
+            fail_cam,
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            stop_count,
+            inj_stats,
+            CameraRetryPolicy {
+                retry_delays: vec![Duration::from_millis(15), Duration::from_millis(25)],
+                max_consecutive_frame_errors: 3,
+            },
+        )
     }
 
     fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
@@ -1218,7 +1583,10 @@ mod tests {
     fn runtime_missing_models_reports_status_without_panicking() {
         let deps = RuntimeDeps {
             camera_factory: Box::new(FakeCameraFactory {
+                fail_start: Arc::new(AtomicBool::new(false)),
                 fail_next: Arc::new(AtomicBool::new(false)),
+                transient_fails_remaining: Arc::new(AtomicUsize::new(0)),
+                start_attempts: Arc::new(AtomicUsize::new(0)),
                 stop_count: Arc::new(AtomicUsize::new(0)),
             }),
             vision_loader: Box::new(|_| {
@@ -1235,6 +1603,7 @@ mod tests {
             touchpad_sync_reader: Box::new(TouchpadSwipeSyncStatus::default),
             skip_camera_enumeration: true,
             enable_global_hotkey: false,
+            camera_retry: CameraRetryPolicy::default(),
         };
 
         let mut rt =
@@ -1250,6 +1619,13 @@ mod tests {
                 .status_detail
                 .contains("download_models")
         );
+
+        // Unpausing while models are missing must remain blocked in ModelsMissing.
+        rt.bridge().send(ControlCommand::SetPaused(false));
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(rt.bridge().snapshot().status, RuntimeStatus::ModelsMissing);
+        assert!(rt.bridge().snapshot().paused);
+
         rt.shutdown();
     }
 
@@ -1422,5 +1798,197 @@ mod tests {
             eff_off.gestures.four_finger_swipe_vertical_action,
             SwipeVerticalAction::Disabled
         );
+    }
+
+    #[test]
+    fn runtime_transient_frame_errors_recover_without_stopping_camera() {
+        let transient_fails = Arc::new(AtomicUsize::new(2));
+        let start_attempts = Arc::new(AtomicUsize::new(0));
+        let stop_count = Arc::new(AtomicUsize::new(0));
+        let inj_stats = Arc::new(InjectorStats::default());
+        let deps = fake_deps_with_retry(
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&transient_fails),
+            Arc::clone(&start_attempts),
+            Arc::clone(&stop_count),
+            Arc::clone(&inj_stats),
+            CameraRetryPolicy {
+                retry_delays: vec![Duration::from_millis(20)],
+                max_consecutive_frame_errors: 3,
+            },
+        );
+
+        let mut rt =
+            ControllerRuntime::start(PathBuf::from("unused.toml"), AppConfig::default(), deps)
+                .expect("start runtime");
+
+        assert!(wait_until(Duration::from_secs(2), || {
+            rt.bridge().snapshot().status == RuntimeStatus::Active
+                && inj_stats.moves.load(Ordering::Relaxed) > 0
+        }));
+        assert_eq!(transient_fails.load(Ordering::Acquire), 0);
+        assert_eq!(start_attempts.load(Ordering::Relaxed), 1);
+        assert_eq!(stop_count.load(Ordering::Relaxed), 0);
+        rt.shutdown();
+    }
+
+    #[test]
+    fn runtime_camera_recovers_automatically_during_bounded_retry_backoff() {
+        let fail_start = Arc::new(AtomicBool::new(true));
+        let fail_next = Arc::new(AtomicBool::new(false));
+        let start_attempts = Arc::new(AtomicUsize::new(0));
+        let stop_count = Arc::new(AtomicUsize::new(0));
+        let inj_stats = Arc::new(InjectorStats::default());
+        let deps = fake_deps_with_retry(
+            Arc::clone(&fail_start),
+            Arc::clone(&fail_next),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::clone(&start_attempts),
+            Arc::clone(&stop_count),
+            Arc::clone(&inj_stats),
+            CameraRetryPolicy {
+                retry_delays: vec![
+                    Duration::from_millis(40),
+                    Duration::from_millis(80),
+                    Duration::from_millis(120),
+                ],
+                max_consecutive_frame_errors: 3,
+            },
+        );
+
+        let mut rt =
+            ControllerRuntime::start(PathBuf::from("unused.toml"), AppConfig::default(), deps)
+                .expect("start runtime");
+
+        assert!(wait_until(Duration::from_secs(2), || {
+            let snap = rt.bridge().snapshot();
+            snap.status == RuntimeStatus::CameraError
+                && !snap.paused
+                && snap.tracking_mode_label == "Reconnecting"
+                && start_attempts.load(Ordering::Relaxed) >= 1
+        }));
+
+        // Simulate camera becoming available mid-backoff without manual Resume.
+        fail_start.store(false, Ordering::Release);
+        assert!(wait_until(Duration::from_secs(2), || {
+            rt.bridge().snapshot().status == RuntimeStatus::Active && !rt.bridge().snapshot().paused
+        }));
+
+        // Now simulate a mid-stream disconnect and automatic recovery.
+        fail_next.store(true, Ordering::Release);
+        assert!(wait_until(Duration::from_secs(2), || {
+            let snap = rt.bridge().snapshot();
+            snap.status == RuntimeStatus::CameraError
+                && !snap.paused
+                && stop_count.load(Ordering::Relaxed) >= 1
+        }));
+        fail_next.store(false, Ordering::Release);
+        assert!(wait_until(Duration::from_secs(2), || {
+            rt.bridge().snapshot().status == RuntimeStatus::Active && !rt.bridge().snapshot().paused
+        }));
+
+        rt.shutdown();
+    }
+
+    #[test]
+    fn runtime_switching_camera_recovers_from_paused_camera_error() {
+        let fail_start = Arc::new(AtomicBool::new(true));
+        let stop_count = Arc::new(AtomicUsize::new(0));
+        let inj_stats = Arc::new(InjectorStats::default());
+        let deps = fake_deps_with_retry(
+            Arc::clone(&fail_start),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            stop_count,
+            inj_stats,
+            CameraRetryPolicy {
+                retry_delays: vec![Duration::from_millis(10)],
+                max_consecutive_frame_errors: 2,
+            },
+        );
+
+        let mut rt =
+            ControllerRuntime::start(PathBuf::from("unused.toml"), AppConfig::default(), deps)
+                .expect("start runtime");
+
+        assert!(wait_until(Duration::from_secs(2), || {
+            let snap = rt.bridge().snapshot();
+            snap.status == RuntimeStatus::CameraError && snap.paused
+        }));
+
+        fail_start.store(false, Ordering::Release);
+        let mut next_cfg = AppConfig::default();
+        next_cfg.camera.device_index = 1;
+        rt.bridge()
+            .send(ControlCommand::ApplyConfig(Box::new(next_cfg)));
+
+        assert!(wait_until(Duration::from_secs(2), || {
+            rt.bridge().snapshot().status == RuntimeStatus::Active && !rt.bridge().snapshot().paused
+        }));
+        rt.shutdown();
+    }
+
+    #[test]
+    fn runtime_shutdown_during_camera_retry_backoff_completes_promptly() {
+        let fail_start = Arc::new(AtomicBool::new(true));
+        let deps = fake_deps_with_retry(
+            fail_start,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(InjectorStats::default()),
+            CameraRetryPolicy {
+                retry_delays: vec![Duration::from_secs(10)],
+                max_consecutive_frame_errors: 2,
+            },
+        );
+
+        let mut rt =
+            ControllerRuntime::start(PathBuf::from("unused.toml"), AppConfig::default(), deps)
+                .expect("start runtime");
+
+        assert!(wait_until(Duration::from_secs(2), || {
+            rt.bridge().snapshot().status == RuntimeStatus::CameraError
+        }));
+
+        let start = Instant::now();
+        rt.shutdown();
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "shutdown must wake retry backoff immediately, took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn runtime_start_ok_but_capture_fail_still_exhausts_bounded_retries() {
+        let fail_next = Arc::new(AtomicBool::new(true));
+        let start_attempts = Arc::new(AtomicUsize::new(0));
+        let deps = fake_deps_with_retry(
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&fail_next),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::clone(&start_attempts),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(InjectorStats::default()),
+            CameraRetryPolicy {
+                retry_delays: vec![Duration::from_millis(10), Duration::from_millis(15)],
+                max_consecutive_frame_errors: 2,
+            },
+        );
+
+        let mut rt =
+            ControllerRuntime::start(PathBuf::from("unused.toml"), AppConfig::default(), deps)
+                .expect("start runtime");
+
+        assert!(wait_until(Duration::from_secs(2), || {
+            let snap = rt.bridge().snapshot();
+            snap.status == RuntimeStatus::CameraError && snap.paused
+        }));
+        assert_eq!(start_attempts.load(Ordering::Relaxed), 3);
+        rt.shutdown();
     }
 }
