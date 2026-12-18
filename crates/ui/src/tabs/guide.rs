@@ -139,7 +139,7 @@ pub fn show(ui: &mut egui::Ui, config: &AppConfig, telemetry: &TelemetrySnapshot
             "3. Left Click",
             "QUICK PINCH",
             format!(
-                "Pinch Thumb + Index together and release before {} ms. Automatically rewinds micro-drift.",
+                "Pinch Thumb + Index together (tip or side of index tip works even with slight tilt) and release before {} ms. Automatically rewinds micro-drift and snaps fast double-clicks.",
                 config.pointer.drag_hold_ms
             ),
         ),

@@ -264,11 +264,35 @@ impl AirbornesisApp {
                                                             );
                                                     }
                                                     NavTab::Gestures => {
-                                                        config_changed |= tabs::gestures::show(
-                                                            ui,
-                                                            &mut self.config,
-                                                            &telemetry,
-                                                        );
+                                                        let mut open_personal_cal = false;
+                                                        let mut clear_personal_cal = false;
+                                                        config_changed |=
+                                                            tabs::gestures::show_with_actions(
+                                                                ui,
+                                                                &mut self.config,
+                                                                &telemetry,
+                                                                &mut open_personal_cal,
+                                                                &mut clear_personal_cal,
+                                                            );
+                                                        if open_personal_cal {
+                                                            self.wizard
+                                                                .open_personal_click_and_enable_sandbox(
+                                                                    &self.bridge,
+                                                                );
+                                                        }
+                                                        if clear_personal_cal {
+                                                            let prof_path =
+                                                                AppConfig::personal_click_profile_path(
+                                                                    &self.config_path,
+                                                                );
+                                                            let _ =
+                                                                std::fs::remove_file(prof_path);
+                                                            self.bridge.send(
+                                                                ControlCommand::ApplyPersonalProfile(
+                                                                    None,
+                                                                ),
+                                                            );
+                                                        }
                                                     }
                                                     NavTab::Camera => {
                                                         config_changed |=
@@ -307,10 +331,13 @@ impl AirbornesisApp {
                 });
             });
 
-        if self
-            .wizard
-            .show(ui.ctx(), &telemetry, &mut self.config, &self.bridge)
-        {
+        if self.wizard.show(
+            ui.ctx(),
+            &telemetry,
+            &mut self.config,
+            &self.config_path,
+            &self.bridge,
+        ) {
             config_changed = true;
         }
 
@@ -739,7 +766,7 @@ fn sidebar_calibrate_row(ui: &mut egui::Ui, active: bool) -> egui::Response {
             fg,
         );
     }
-    resp.on_hover_text("Open 3-Step Calibration Wizard")
+    resp.on_hover_text("Open 4-Step Calibration Wizard")
 }
 
 fn sidebar_status_text(telemetry: &TelemetrySnapshot) -> &'static str {

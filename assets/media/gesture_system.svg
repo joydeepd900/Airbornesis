@@ -22,9 +22,9 @@
   <rect x="488" y="92" width="440" height="10" fill="#1C1C21" />
   <circle cx="504" cy="88" r="3" fill="#FFFFFF" />
   <text x="514" y="93" fill="#FFFFFF" font-family="Plus Jakarta Sans, Inter, Segoe UI, Arial, sans-serif" font-size="12" font-weight="700">DOMINANT PINCH CLICKS &amp; DRAG</text>
-  <text x="504" y="124" fill="#F4F4F5" font-family="Plus Jakarta Sans, Inter, Segoe UI, Arial, sans-serif" font-size="12.5" font-weight="600">Thumb + Index (&lt; 300 ms)</text>
+  <text x="504" y="124" fill="#F4F4F5" font-family="Plus Jakarta Sans, Inter, Segoe UI, Arial, sans-serif" font-size="12.5" font-weight="600">Thumb + Index (&lt; 240 ms)</text>
   <text x="504" y="140" fill="#8B8B94" font-family="Plus Jakarta Sans, Inter, Segoe UI, Arial, sans-serif" font-size="11.5">Left Click with 80 ms micro-drift lookback rewind</text>
-  <text x="504" y="166" fill="#D4D4D8" font-family="Plus Jakarta Sans, Inter, Segoe UI, Arial, sans-serif" font-size="12.5" font-weight="600">Thumb + Index (&gt;= 300 ms or move &gt; 0.025)</text>
+  <text x="504" y="166" fill="#D4D4D8" font-family="Plus Jakarta Sans, Inter, Segoe UI, Arial, sans-serif" font-size="12.5" font-weight="600">Thumb + Index (&gt;= 240 ms or move &gt; 0.025)</text>
   <text x="504" y="182" fill="#8B8B94" font-family="Plus Jakarta Sans, Inter, Segoe UI, Arial, sans-serif" font-size="11.5">Left Click &amp; Drag until pinch widens past exit hysteresis</text>
   <text x="504" y="204" fill="#D4D4D8" font-family="JetBrains Mono, Consolas, monospace" font-size="10">Thumb+Mid = Right Click · Thumb+Ring = Middle Click (&lt;450 ms)</text>
 

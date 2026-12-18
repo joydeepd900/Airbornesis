@@ -159,6 +159,7 @@ impl SyntheticHand {
             points: pts,
             confidence: 0.99,
             is_right_hand: true,
+            ..HandLandmarks::default()
         }
     }
 }
@@ -3187,4 +3188,675 @@ fn test_swap_swipe_fingers_exchanges_three_and_four_finger_controls_and_mid_glid
         fsm.step(Some(&index_enabled), pos, DT_60FPS);
     }
     assert_eq!(fsm.state(), GestureState::IndexSwipeArmed);
+}
+
+#[test]
+fn test_tilted_lateral_dip_pinch_and_3d_world_pinch_fire_left_click_safely() {
+    let pos = Vec2::new(0.50, 0.50);
+
+    // Part A: 3D world landmark assist catches foreshortened forward index curl.
+    let mut cfg = AppConfig::default();
+    cfg.gestures.tilt_pinch_assist = true;
+    let mut fsm = GestureStateMachine::new(cfg.clone());
+    let open = SyntheticHand {
+        anchor_center: pos,
+        ..SyntheticHand::default()
+    }
+    .build();
+    fsm.step(Some(&open), pos, DT_60FPS);
+
+    let mut tilted_3d = SyntheticHand {
+        anchor_center: pos,
+        thumb_index_ratio: Some(0.33), // > 0.28 in 2D XY due to foreshortening
+        ..SyntheticHand::default()
+    }
+    .build();
+    let mut wp = [Vec3::ZERO; 21];
+    wp[WRIST] = Vec3::new(0.0, 0.05, 0.0);
+    wp[MIDDLE_MCP] = Vec3::new(0.0, -0.05, 0.0);
+    wp[THUMB_TIP] = Vec3::new(-0.02, -0.03, -0.02);
+    wp[INDEX_TIP] = Vec3::new(-0.002, -0.03, -0.032); // 0.216 < 0.28 in 3D world space
+    wp[MIDDLE_TIP] = Vec3::new(0.01, -0.11, 0.0);
+    wp[RING_TIP] = Vec3::new(0.03, -0.10, 0.0);
+    tilted_3d.world_points = Some(wp);
+
+    fsm.step(Some(&tilted_3d), pos, DT_60FPS);
+    assert_eq!(fsm.state(), GestureState::LeftPinchPending);
+    let batch = fsm.step(Some(&open), pos, DT_60FPS);
+    assert!(batch.contains(&ActionEvent::MouseDown(MouseButton::Left)));
+    assert!(batch.contains(&ActionEvent::MouseUp(MouseButton::Left)));
+
+    // Part B: With tilt_pinch_assist disabled, 0.33 2D XY does NOT enter pinch.
+    cfg.gestures.tilt_pinch_assist = false;
+    fsm.update_config(cfg.clone());
+    fsm.step(Some(&tilted_3d), pos, DT_60FPS);
+    assert_eq!(fsm.state(), GestureState::Tracking);
+
+    // Part C: Lateral DIP pinch (Middle/Ring/Pinky extended, Index slightly curled, thumb on INDEX_DIP).
+    cfg.gestures.tilt_pinch_assist = true;
+    fsm.update_config(cfg);
+    let mut lateral = SyntheticHand {
+        anchor_center: pos,
+        extended: [false, true, true, true],
+        custom_ext_ratios: [Some(1.08), None, None, None],
+        thumb_index_ratio: Some(0.34),
+        ..SyntheticHand::default()
+    }
+    .build();
+    let s = lateral.palm_scale();
+    let dip = lateral.points[INDEX_DIP].xy();
+    lateral.points[THUMB_TIP] = Vec3::new(dip.x - 0.19 * s, dip.y, 0.0);
+    // Keep INDEX_TIP at 0.34 * s away from THUMB_TIP so pure tip distance wouldn't fire alone.
+    let thumb = lateral.points[THUMB_TIP].xy();
+    lateral.points[INDEX_TIP] = Vec3::new(thumb.x + 0.34 * s, thumb.y, 0.0);
+
+    fsm.step(Some(&lateral), pos, DT_60FPS);
+    assert_eq!(fsm.state(), GestureState::LeftPinchPending);
+    let batch = fsm.step(Some(&open), pos, DT_60FPS);
+    assert!(batch.contains(&ActionEvent::MouseDown(MouseButton::Left)));
+
+    // Right click (Thumb + Middle) must still win cleanly over lateral Index DIP assist.
+    let right_pinch = SyntheticHand {
+        anchor_center: pos,
+        thumb_middle_ratio: Some(0.20),
+        ..SyntheticHand::default()
+    }
+    .build();
+    fsm.step(Some(&right_pinch), pos, DT_60FPS);
+    assert_eq!(fsm.state(), GestureState::RightPinchPending);
+}
+
+#[test]
+fn test_double_click_snap_rewinds_inter_click_drift_near_target_only() {
+    let mut cfg = AppConfig::default();
+    cfg.pointer.deadzone = 0.0;
+    cfg.pointer.double_click_snap_ms = 420;
+    let mut fsm = GestureStateMachine::new(cfg);
+
+    let mut pos = Vec2::new(0.50, 0.50);
+    let open = |p: Vec2| {
+        SyntheticHand {
+            anchor_center: p,
+            ..SyntheticHand::default()
+        }
+        .build()
+    };
+    let pinch = |p: Vec2| {
+        SyntheticHand {
+            anchor_center: p,
+            thumb_index_ratio: Some(0.20),
+            ..SyntheticHand::default()
+        }
+        .build()
+    };
+
+    // Stabilize, then perform Click 1 cleanly.
+    fsm.step(Some(&open(pos)), pos, DT_60FPS);
+    fsm.step(Some(&pinch(pos)), pos, DT_60FPS);
+    let b1 = fsm.step(Some(&open(pos)), pos, DT_60FPS);
+    assert!(b1.contains(&ActionEvent::MouseUp(MouseButton::Left)));
+
+    // Drift gently (+0.008 in x/y total, emitting integer relative pixels) over ~100 ms (< 420 ms).
+    let mut inter_click_move = (0i32, 0i32);
+    for _ in 0..6 {
+        pos.x += 0.0015;
+        pos.y += 0.0010;
+        let b = fsm.step(Some(&open(pos)), pos, DT_60FPS);
+        let (dx, dy) = collect_relative_move(&b);
+        inter_click_move.0 += dx;
+        inter_click_move.1 += dy;
+    }
+    assert!(inter_click_move.0 > 0 && inter_click_move.1 > 0);
+
+    // Click 2 within window & small distance -> snap must undo entire inter-click wobble.
+    fsm.step(Some(&pinch(pos)), pos, DT_60FPS);
+    let b2 = fsm.step(Some(&open(pos)), pos, DT_60FPS);
+    assert!(b2.contains(&ActionEvent::MouseUp(MouseButton::Left)));
+    let (snap_dx, snap_dy) = collect_relative_move(&b2);
+    assert_eq!(snap_dx, -inter_click_move.0);
+    assert_eq!(snap_dy, -inter_click_move.1);
+
+    // Deliberate movement > 0.045 away -> Click 3 must NOT snap back to Click 1!
+    let mut far_move = (0i32, 0i32);
+    for _ in 0..6 {
+        pos.x += 0.009;
+        let b = fsm.step(Some(&open(pos)), pos, DT_60FPS);
+        let (dx, _) = collect_relative_move(&b);
+        far_move.0 += dx;
+    }
+    assert!(far_move.0 > 40);
+    fsm.step(Some(&pinch(pos)), pos, DT_60FPS);
+    let b3 = fsm.step(Some(&open(pos)), pos, DT_60FPS);
+    let (far_snap_dx, _) = collect_relative_move(&b3);
+    assert!(
+        far_snap_dx.abs() < 25,
+        "intentional large move must not snap back across screen (got {far_snap_dx})"
+    );
+}
+
+#[test]
+fn test_upright_open_hand_and_right_click_approach_never_misfire_left_click() {
+    let mut cfg = AppConfig::default();
+    cfg.gestures.tilt_pinch_assist = true;
+    let mut fsm = GestureStateMachine::new(cfg);
+    let pos = Vec2::new(0.50, 0.50);
+
+    let open = SyntheticHand {
+        anchor_center: pos,
+        ..SyntheticHand::default()
+    }
+    .build();
+    fsm.step(Some(&open), pos, DT_60FPS);
+
+    // Thumb crossing close to Index DIP while preparing Right-Click (middle approaching 0.31)
+    // must keep tracking and then fire Right-Click cleanly without hijacking Left-Click.
+    let mut right_approach = SyntheticHand {
+        anchor_center: pos,
+        custom_ext_ratios: [Some(1.14), None, None, None],
+        thumb_middle_ratio: Some(0.31),
+        ..SyntheticHand::default()
+    }
+    .build();
+    let s = right_approach.palm_scale();
+    let dip = right_approach.points[INDEX_DIP].xy();
+    right_approach.points[THUMB_TIP] = Vec3::new(dip.x + 0.19 * s, dip.y, 0.0);
+    let t = right_approach.points[THUMB_TIP].xy();
+    right_approach.points[MIDDLE_TIP] = Vec3::new(t.x, t.y - 0.31 * s, 0.0);
+    right_approach.points[INDEX_TIP] = Vec3::new(dip.x - 0.32 * s, dip.y - 0.15 * s, 0.0);
+
+    fsm.step(Some(&right_approach), pos, DT_60FPS);
+    assert_ne!(fsm.state(), GestureState::LeftPinchPending);
+
+    // Now complete Right-Click (Thumb + Middle <= 0.28) and release -> Right click fires.
+    let right_pinch = SyntheticHand {
+        anchor_center: pos,
+        thumb_middle_ratio: Some(0.20),
+        ..SyntheticHand::default()
+    }
+    .build();
+    fsm.step(Some(&right_pinch), pos, DT_60FPS);
+    assert_eq!(fsm.state(), GestureState::RightPinchPending);
+    let right_batch = fsm.step(Some(&open), pos, DT_60FPS);
+    assert!(right_batch.contains(&ActionEvent::MouseDown(MouseButton::Right)));
+    assert!(!right_batch.contains(&ActionEvent::MouseDown(MouseButton::Left)));
+}
+
+#[test]
+fn test_calibrated_profile_assists_tilted_left_click_without_breaking_right_click_or_scroll() {
+    use airbornesis_core::{PersonalClickProfile, fit_personal_click_profile};
+
+    let build_tilted_left = |jitter: f32| -> HandLandmarks {
+        let mut lm = SyntheticHand {
+            anchor_center: Vec2::new(0.50 + jitter * 0.01, 0.50),
+            extended: [false, true, true, true],
+            custom_ext_ratios: [Some(1.06), None, None, None],
+            thumb_index_ratio: Some(0.36 + jitter * 0.01),
+            ..SyntheticHand::default()
+        }
+        .build();
+        let s = lm.palm_scale();
+        // Keep thumb further than DIP threshold (0.32 * s) so uncalibrated geometry stays silent,
+        // while forward Z + slight tilt foreshortens Index PIP->TIP cleanly for personal classifier.
+        let idx_tip = lm.points[INDEX_TIP].xy();
+        lm.points[THUMB_TIP] = Vec3::new(idx_tip.x - (0.36 + jitter * 0.01) * s, idx_tip.y, 0.02);
+        lm.points[INDEX_DIP] = Vec3::new(idx_tip.x + 0.05 * s, idx_tip.y - 0.14 * s, 0.0);
+        lm.points[INDEX_PIP] = Vec3::new(idx_tip.x + 0.04 * s, idx_tip.y - 0.02 * s, 0.0);
+        lm
+    };
+
+    let open_samples: Vec<HandLandmarks> = (0..24)
+        .map(|i| {
+            SyntheticHand {
+                anchor_center: Vec2::new(0.45 + i as f32 * 0.004, 0.50),
+                ..SyntheticHand::default()
+            }
+            .build()
+        })
+        .collect();
+    let left_samples: Vec<HandLandmarks> = (0..24)
+        .map(|i| build_tilted_left((i % 5) as f32 * 0.25 - 0.5))
+        .collect();
+    let right_samples: Vec<HandLandmarks> = (0..24)
+        .map(|i| {
+            SyntheticHand {
+                anchor_center: Vec2::new(0.50, 0.48 + (i % 4) as f32 * 0.005),
+                thumb_middle_ratio: Some(0.18 + (i % 3) as f32 * 0.015),
+                ..SyntheticHand::default()
+            }
+            .build()
+        })
+        .collect();
+
+    let (profile, summary) =
+        fit_personal_click_profile(&open_samples, &left_samples, &right_samples)
+            .expect("fit 3-class personal click profile");
+    assert!(
+        summary.train_accuracy >= 0.90,
+        "expected >= 90% accuracy (got {:.2})",
+        summary.train_accuracy
+    );
+    assert!(
+        summary.elapsed_ms < 80.0,
+        "expected < 80 ms calibration fit (got {:.1} ms)",
+        summary.elapsed_ms
+    );
+
+    // Verify TOML round-trip cleanly.
+    let raw_toml = profile.to_toml_string().expect("serialize profile");
+    let decoded = PersonalClickProfile::from_toml_str(&raw_toml).expect("deserialize profile");
+
+    let mut cfg = AppConfig::default();
+    cfg.gestures.smooth_landmarks = false;
+    let mut fsm = GestureStateMachine::new(cfg);
+    let pos = Vec2::new(0.50, 0.50);
+    let open = SyntheticHand {
+        anchor_center: pos,
+        ..SyntheticHand::default()
+    }
+    .build();
+    let tilted_left = build_tilted_left(0.0);
+
+    // Uncalibrated: tilted_left stays Tracking without firing LeftPinchPending.
+    fsm.step(Some(&open), pos, DT_60FPS);
+    fsm.step(Some(&tilted_left), pos, DT_60FPS);
+    assert_eq!(fsm.state(), GestureState::Tracking);
+
+    // Calibrated: exact same tilted_left now enters LeftPinchPending and clicks cleanly!
+    fsm.set_personal_profile(Some(decoded));
+    fsm.step(Some(&tilted_left), pos, DT_60FPS);
+    assert_eq!(fsm.state(), GestureState::LeftPinchPending);
+    let left_batch = fsm.step(Some(&open), pos, DT_60FPS);
+    assert!(left_batch.contains(&ActionEvent::MouseDown(MouseButton::Left)));
+    assert!(left_batch.contains(&ActionEvent::MouseUp(MouseButton::Left)));
+
+    // Right-Click must still enter RightPinchPending and click Right cleanly.
+    let right = SyntheticHand {
+        anchor_center: pos,
+        thumb_middle_ratio: Some(0.19),
+        ..SyntheticHand::default()
+    }
+    .build();
+    fsm.step(Some(&right), pos, DT_60FPS);
+    assert_eq!(fsm.state(), GestureState::RightPinchPending);
+    let right_batch = fsm.step(Some(&open), pos, DT_60FPS);
+    assert!(right_batch.contains(&ActionEvent::MouseDown(MouseButton::Right)));
+
+    // Strict Two-Finger Scroll pose must still enter ScrollActive cleanly.
+    let scroll = SyntheticHand {
+        anchor_center: pos,
+        extended: [true, true, false, false],
+        index_middle_spread_ratio: Some(0.18),
+        ..SyntheticHand::default()
+    }
+    .build();
+    for _ in 0..7 {
+        fsm.step(Some(&scroll), pos, DT_60FPS);
+    }
+    assert_eq!(fsm.state(), GestureState::ScrollActive);
+    fsm.step(Some(&open), pos, DT_60FPS);
+
+    // Straight upright normal pinch (xy=0.20) must still work cleanly too.
+    let straight_pinch = SyntheticHand {
+        anchor_center: pos,
+        thumb_index_ratio: Some(0.20),
+        ..SyntheticHand::default()
+    }
+    .build();
+    fsm.step(Some(&straight_pinch), pos, DT_60FPS);
+    assert_eq!(fsm.state(), GestureState::LeftPinchPending);
+}
+
+#[test]
+fn test_scroll_sticky_axis_lock_and_grace_prevent_horizontal_leak_and_flicker() {
+    let mut fsm = GestureStateMachine::new(AppConfig::default());
+    let mut pos = Vec2::new(0.50, 0.50);
+    let open = SyntheticHand {
+        anchor_center: pos,
+        ..SyntheticHand::default()
+    }
+    .build();
+    fsm.step(Some(&open), pos, DT_60FPS);
+
+    // Enter ScrollActive (>= 90 ms).
+    for _ in 0..7 {
+        let scroll = SyntheticHand {
+            anchor_center: pos,
+            extended: [true, true, false, false],
+            index_middle_spread_ratio: Some(0.22),
+            ..SyntheticHand::default()
+        }
+        .build();
+        fsm.step(Some(&scroll), pos, DT_60FPS);
+    }
+    assert_eq!(fsm.state(), GestureState::ScrollActive);
+
+    // Establish vertical scroll stroke so Vertical axis locks cleanly.
+    for _ in 0..4 {
+        pos.y += 0.010;
+        let scroll = SyntheticHand {
+            anchor_center: pos,
+            extended: [true, true, false, false],
+            index_middle_spread_ratio: Some(0.22),
+            ..SyntheticHand::default()
+        }
+        .build();
+        fsm.step(Some(&scroll), pos, DT_60FPS);
+    }
+
+    // Slow vertical continuation (0.0003/frame) paired with tiny horizontal wobble (0.0005/frame):
+    // latched Vertical lock must block dx_hi_res even when |dx| > |dy|, and slow dy must still accumulate.
+    let mut total_sx = 0i32;
+    let mut total_sy = 0i32;
+    for i in 0..16 {
+        pos.y += 0.0003;
+        pos.x += if i % 2 == 0 { 0.0005 } else { -0.0005 };
+        let scroll = SyntheticHand {
+            anchor_center: pos,
+            extended: [true, true, false, false],
+            index_middle_spread_ratio: Some(0.22),
+            ..SyntheticHand::default()
+        }
+        .build();
+        for ev in &fsm.step(Some(&scroll), pos, DT_60FPS) {
+            if let ActionEvent::Scroll {
+                dx_hi_res,
+                dy_hi_res,
+            } = *ev
+            {
+                total_sx += dx_hi_res.abs();
+                total_sy += dy_hi_res;
+            }
+        }
+    }
+    assert_eq!(
+        total_sx, 0,
+        "latched vertical scroll must block horizontal leak"
+    );
+    assert!(
+        total_sy >= 3,
+        "slow steady scroll below 0.0004/frame must accumulate cleanly (got total_sy={total_sy})"
+    );
+
+    // Brief 2-frame (33 ms < 80 ms) Ring wiggle to 1.08 must keep ScrollActive alive without cursor leak.
+    for _ in 0..2 {
+        let wiggle = SyntheticHand {
+            anchor_center: pos,
+            custom_ext_ratios: [Some(1.38), Some(1.38), Some(1.08), Some(0.85)],
+            index_middle_spread_ratio: Some(0.22),
+            ..SyntheticHand::default()
+        }
+        .build();
+        let batch = fsm.step(Some(&wiggle), pos, DT_60FPS);
+        assert_eq!(fsm.state(), GestureState::ScrollActive);
+        assert!(
+            !batch
+                .iter()
+                .any(|e| matches!(e, ActionEvent::MoveRelative { .. }))
+        );
+    }
+
+    // Recover scroll pose -> still ScrollActive.
+    let back = SyntheticHand {
+        anchor_center: pos,
+        extended: [true, true, false, false],
+        index_middle_spread_ratio: Some(0.22),
+        ..SyntheticHand::default()
+    }
+    .build();
+    fsm.step(Some(&back), pos, DT_60FPS);
+    assert_eq!(fsm.state(), GestureState::ScrollActive);
+
+    // Open Palm exits immediately on frame 1 (no grace lag) and halts inertia.
+    let open_brake = SyntheticHand {
+        anchor_center: pos,
+        extended: [true, true, true, true],
+        ..SyntheticHand::default()
+    }
+    .build();
+    let brake_batch = fsm.step(Some(&open_brake), pos, DT_60FPS);
+    assert_eq!(fsm.state(), GestureState::Tracking);
+    assert!(
+        !brake_batch
+            .iter()
+            .any(|e| matches!(e, ActionEvent::Scroll { .. }))
+    );
+}
+
+#[test]
+fn test_zoom_slow_spread_accumulates_latches_ctrl_and_releases_on_exit_or_idle() {
+    let mut fsm = GestureStateMachine::new(AppConfig::default());
+    let pos = Vec2::new(0.50, 0.50);
+    let open = SyntheticHand {
+        anchor_center: pos,
+        ..SyntheticHand::default()
+    }
+    .build();
+    fsm.step(Some(&open), pos, DT_60FPS);
+
+    let mut spread = 0.48_f32;
+    for _ in 0..8 {
+        let zoom = SyntheticHand {
+            anchor_center: pos,
+            extended: [true, true, false, false],
+            thumb_index_ratio: Some(spread),
+            index_middle_spread_ratio: Some(0.45),
+            ..SyntheticHand::default()
+        }
+        .build();
+        fsm.step(Some(&zoom), pos, DT_60FPS);
+    }
+    assert_eq!(fsm.state(), GestureState::ZoomActive);
+
+    // Slow deliberate spread (+0.0035/frame < old 0.006 deadband) over 30 frames must emit
+    // ZoomModifier(true) before the first ZoomWheel and accumulate detents cleanly.
+    let mut events = Vec::new();
+    for _ in 0..30 {
+        spread += 0.0035;
+        let zoom = SyntheticHand {
+            anchor_center: pos,
+            extended: [true, true, false, false],
+            thumb_index_ratio: Some(spread),
+            index_middle_spread_ratio: Some(0.45),
+            ..SyntheticHand::default()
+        }
+        .build();
+        for ev in &fsm.step(Some(&zoom), pos, DT_60FPS) {
+            events.push(*ev);
+        }
+    }
+    let first_mod = events
+        .iter()
+        .position(|e| *e == ActionEvent::ZoomModifier(true))
+        .expect("ZoomModifier(true) emitted before wheel");
+    let first_wheel = events
+        .iter()
+        .position(|e| matches!(e, ActionEvent::ZoomWheel { delta_hi_res } if *delta_hi_res > 0))
+        .expect("slow spread must emit positive ZoomWheel");
+    assert!(first_mod < first_wheel);
+    assert!(!events.contains(&ActionEvent::ZoomModifier(false)));
+
+    // 2-frame Ring flicker (< 80 ms) stays in ZoomActive.
+    for _ in 0..2 {
+        let glitch = SyntheticHand {
+            anchor_center: pos,
+            custom_ext_ratios: [Some(1.40), Some(1.40), Some(1.18), Some(0.85)],
+            thumb_index_ratio: Some(spread),
+            index_middle_spread_ratio: Some(0.45),
+            ..SyntheticHand::default()
+        }
+        .build();
+        fsm.step(Some(&glitch), pos, DT_60FPS);
+        assert_eq!(fsm.state(), GestureState::ZoomActive);
+    }
+
+    // Idle >= 300 ms while holding zoom pose releases Ctrl modifier cleanly.
+    let mut idle_released = false;
+    for _ in 0..22 {
+        let hold = SyntheticHand {
+            anchor_center: pos,
+            extended: [true, true, false, false],
+            thumb_index_ratio: Some(spread),
+            index_middle_spread_ratio: Some(0.45),
+            ..SyntheticHand::default()
+        }
+        .build();
+        let batch = fsm.step(Some(&hold), pos, DT_60FPS);
+        if batch.contains(&ActionEvent::ZoomModifier(false)) {
+            idle_released = true;
+        }
+    }
+    assert!(
+        idle_released,
+        "zoom idle >= 300 ms must release Ctrl modifier"
+    );
+
+    // Re-zooming inward re-latches Ctrl, and opening all fingers exits & releases Ctrl immediately.
+    let mut re_latched = false;
+    for _ in 0..12 {
+        spread -= 0.012;
+        let zoom_in = SyntheticHand {
+            anchor_center: pos,
+            extended: [true, true, false, false],
+            thumb_index_ratio: Some(spread),
+            index_middle_spread_ratio: Some(0.45),
+            ..SyntheticHand::default()
+        }
+        .build();
+        let batch = fsm.step(Some(&zoom_in), pos, DT_60FPS);
+        if batch.contains(&ActionEvent::ZoomModifier(true)) {
+            re_latched = true;
+        }
+    }
+    assert!(re_latched, "resuming zoom after idle must re-latch Ctrl");
+
+    let exit_batch = fsm.step(Some(&open), pos, DT_60FPS);
+    assert_eq!(fsm.state(), GestureState::Tracking);
+    assert!(
+        exit_batch.contains(&ActionEvent::ZoomModifier(false)),
+        "exiting ZoomActive while Ctrl held must emit ZoomModifier(false)"
+    );
+}
+
+#[test]
+fn test_personal_profile_still_assists_when_tilt_pinch_assist_disabled() {
+    use airbornesis_core::fit_personal_click_profile;
+
+    let build_tilted_left = |jitter: f32| -> HandLandmarks {
+        let mut lm = SyntheticHand {
+            anchor_center: Vec2::new(0.50 + jitter * 0.01, 0.50),
+            extended: [false, true, true, true],
+            custom_ext_ratios: [Some(1.06), None, None, None],
+            thumb_index_ratio: Some(0.36 + jitter * 0.01),
+            ..SyntheticHand::default()
+        }
+        .build();
+        let s = lm.palm_scale();
+        let idx_tip = lm.points[INDEX_TIP].xy();
+        lm.points[THUMB_TIP] = Vec3::new(idx_tip.x - (0.36 + jitter * 0.01) * s, idx_tip.y, 0.02);
+        lm.points[INDEX_DIP] = Vec3::new(idx_tip.x + 0.05 * s, idx_tip.y - 0.14 * s, 0.0);
+        lm.points[INDEX_PIP] = Vec3::new(idx_tip.x + 0.04 * s, idx_tip.y - 0.02 * s, 0.0);
+        lm
+    };
+
+    let open_samples: Vec<_> = (0..16)
+        .map(|i| {
+            SyntheticHand {
+                anchor_center: Vec2::new(0.45 + i as f32 * 0.004, 0.50),
+                ..SyntheticHand::default()
+            }
+            .build()
+        })
+        .collect();
+    let left_samples: Vec<_> = (0..16)
+        .map(|i| build_tilted_left((i % 5) as f32 * 0.25 - 0.5))
+        .collect();
+    let right_samples: Vec<_> = (0..16)
+        .map(|i| {
+            SyntheticHand {
+                anchor_center: Vec2::new(0.50, 0.48 + (i % 4) as f32 * 0.005),
+                thumb_middle_ratio: Some(0.18 + (i % 3) as f32 * 0.015),
+                ..SyntheticHand::default()
+            }
+            .build()
+        })
+        .collect();
+    let (profile, _) =
+        fit_personal_click_profile(&open_samples, &left_samples, &right_samples).expect("fit");
+
+    let mut cfg = AppConfig::default();
+    cfg.gestures.tilt_pinch_assist = false;
+    cfg.gestures.smooth_landmarks = false;
+    let mut fsm = GestureStateMachine::new(cfg);
+    fsm.set_personal_profile(Some(profile));
+
+    let pos = Vec2::new(0.50, 0.50);
+    let open = SyntheticHand {
+        anchor_center: pos,
+        ..SyntheticHand::default()
+    }
+    .build();
+    fsm.step(Some(&open), pos, DT_60FPS);
+    fsm.step(Some(&build_tilted_left(0.0)), pos, DT_60FPS);
+    assert_eq!(
+        fsm.state(),
+        GestureState::LeftPinchPending,
+        "PersonalClickProfile must work even when heuristic tilt_pinch_assist is turned off"
+    );
+}
+
+#[test]
+fn test_tilted_drag_uses_pinch_exit_hysteresis_without_premature_drop() {
+    let mut cfg = AppConfig::default();
+    cfg.gestures.smooth_landmarks = false;
+    let mut fsm = GestureStateMachine::new(cfg);
+    let pos = Vec2::new(0.50, 0.50);
+    let open = SyntheticHand {
+        anchor_center: pos,
+        ..SyntheticHand::default()
+    }
+    .build();
+    fsm.step(Some(&open), pos, DT_60FPS);
+
+    let make_tilted_pinch = |xy_ratio: f32, wp_ratio: f32| -> HandLandmarks {
+        let mut lm = SyntheticHand {
+            anchor_center: pos,
+            extended: [false, true, true, true],
+            custom_ext_ratios: [Some(1.10), Some(1.36), Some(1.32), Some(1.28)],
+            thumb_index_ratio: Some(xy_ratio),
+            ..SyntheticHand::default()
+        }
+        .build();
+        let mut wp = [Vec3::ZERO; 21];
+        wp[WRIST] = Vec3::new(0.0, 0.05, 0.0);
+        wp[MIDDLE_MCP] = Vec3::new(0.0, -0.05, 0.0);
+        wp[THUMB_TIP] = Vec3::new(0.0, 0.0, 0.0);
+        wp[INDEX_TIP] = Vec3::new(wp_ratio * 0.10, 0.0, 0.0);
+        wp[MIDDLE_TIP] = Vec3::new(0.09, -0.08, 0.0);
+        lm.world_points = Some(wp);
+        lm
+    };
+
+    // Enter LeftDragging cleanly.
+    let tight = make_tilted_pinch(0.36, 0.24);
+    for _ in 0..17 {
+        fsm.step(Some(&tight), pos, DT_60FPS);
+    }
+    assert_eq!(fsm.state(), GestureState::LeftDragging);
+
+    // Drift slightly past entry cutoffs (xy=0.45 > 0.42, wp=0.355 > 0.34) but still within pinch_exit_ratio (0.38):
+    // must keep LeftDragging without dropping MouseUp(Left)!
+    let drift_hold = make_tilted_pinch(0.45, 0.355);
+    let hold_ev = fsm.step(Some(&drift_hold), pos, DT_60FPS);
+    assert_eq!(
+        fsm.state(),
+        GestureState::LeftDragging,
+        "tilted drag must hold smoothly up to pinch_exit_ratio"
+    );
+    assert!(!hold_ev.contains(&ActionEvent::MouseUp(MouseButton::Left)));
+
+    // Genuine release past pinch_exit_ratio (0.38) emits MouseUp(Left).
+    let released = make_tilted_pinch(0.54, 0.42);
+    let rel_ev = fsm.step(Some(&released), pos, DT_60FPS);
+    assert_eq!(fsm.state(), GestureState::Tracking);
+    assert!(rel_ev.contains(&ActionEvent::MouseUp(MouseButton::Left)));
 }

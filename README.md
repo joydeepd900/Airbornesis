@@ -3,7 +3,7 @@
 <img src="assets/branding/readme_header.png" alt="Airbornesis" width="680" />
 
 <p>
-  <a href="https://github.com/joydeepd900/Airbornesis/releases/latest"><img src="https://img.shields.io/badge/release-v0.1.1-brightgreen?style=flat-square" alt="Latest Release v0.1.1" /></a>
+  <a href="https://github.com/joydeepd900/Airbornesis/releases/latest"><img src="https://img.shields.io/badge/release-v0.2.0-brightgreen?style=flat-square" alt="Latest Release v0.2.0" /></a>
   <img src="https://img.shields.io/badge/platform-Windows%2011%20%7C%20Linux%20(Wayland%20%7C%20X11)-555555?style=flat-square" alt="Platform Windows 11 and Linux Wayland X11" />
   <img src="https://img.shields.io/badge/rust-1.95%2B-B7410E?style=flat-square" alt="Rust 1.95+" />
   <img src="https://img.shields.io/badge/license-Apache--2.0-lightgrey?style=flat-square" alt="License Apache-2.0" />
@@ -33,8 +33,8 @@
 ## Highlights
 
 - **100% Offline & Private:** Zero cloud calls, zero telemetry, and zero frames written to disk. Pausing shuts off the webcam immediately.
-- **Touchpad Muscle Memory & Crowd Immunity:** Relative palm-anchored ballistics with One Euro smoothing, predictive lead, anti-pinch-drift click lookback, toggleable **Absolute Box** mapping, foreground-weighted acquisition with `4s` spatial memory, and opt-in **Crowd Filter** hand-size locking.
-- **Single-Handed Gestures:** Click, drag, right/middle click, 2D smooth scrolling with kinetic inertia & open-palm brake, pinch zoom, and 3-finger / 4-finger virtual box swipes.
+- **Touchpad Muscle Memory & Crowd Immunity:** Relative palm-anchored ballistics with One Euro smoothing (optional **Dwell Stabilization**), predictive lead, follower micro-deadzone (`0.0006`), anti-pinch-drift click lookback, **Double-Click Snap**, parallel `OneEuro` **Smooth Landmarks** & rigid-palm ROI tracking, toggleable **Absolute Box** mapping, foreground-weighted acquisition with `4s` spatial memory, and opt-in **Crowd Filter**.
+- **Single-Handed Gestures:** Quick click (`< 240 ms` default), drag (`Tilt Pinch Assist` via 3D `world_points` & lateral DIP + optional ~`5.5 s` **Personal Click** calibration), right/middle click, dedicated zero-lead 2D smooth scrolling with sticky axis lock, kinetic inertia & open-palm/fist brake, continuous pinch zoom with **Zoom Speed** scaling, and 3-finger / 4-finger virtual box swipes.
 - **Windows 11 Touchpad Sync:** Reads Windows Precision Touchpad settings (`Alt+Tab`, `Virtual Desktops`, `Overview`, `Media Tracks`, `Volume`) with an instant **Swap 3F ↔ 4F** toggle.
 - **Safety First:** Automatic `ReleaseAll` failsafe on hand loss (`>= 3` frames), pause, camera disconnect (with bounded auto-reconnect backoff), global hotkey (`Ctrl+Shift+Alt+A`), `Ctrl+C`, or exit.
 - **Native & Lightweight:** Built in Rust (`eframe`/`egui` Glow renderer + `ort` ONNX Runtime + Win32 `SendInput` / Linux `/dev/uinput`) with zero-GPU/CPU overhead when minimized to tray.
@@ -53,10 +53,10 @@ Full details, threshold tuning, and troubleshooting live in [`Guide.md`](Guide.m
 | :----------------------- | :-------------------------------------- | :-------------------------------------------------------------------------------------------------------- |
 | **Move Cursor**          | Open hand (`>= 2` fingers open)         | Smooth palm-anchored pointer movement (`0–1` open fingers freezes cursor)                                 |
 | **Clutch / Reposition**  | Closed Fist (`~50 ms`)                  | Freezes pointer so you can recenter your arm cleanly                                                      |
-| **Left Click / Drag**    | Thumb + Index pinch                     | Quick release (`< 300 ms`) clicks with drift rewind; hold drags                                           |
+| **Left Click / Drag**    | Thumb + Index pinch                     | Quick release (`< 240 ms` default) clicks with lookback + Double-Click Snap; hold drags                 |
 | **Right / Middle Click** | Thumb + Middle / Thumb + Ring pinch     | Quick pinch emits click on release (`>= 450 ms` cancels safely)                                           |
-| **2D Smooth Scroll**     | Index + Middle up (Ring & Pinky curled) | Vertical & horizontal scrolling with axis lock, inertia & Open-Palm brake                                 |
-| **Pinch Zoom**           | Thumb + Index + Middle V-spread         | Widen or close Thumb–Index span to emit `Ctrl + Wheel`                                                    |
+| **2D Smooth Scroll**     | Index + Middle up (Ring & Pinky curled) | Dedicated zero-lead 2D scroll with sticky axis lock, inertia & Open-Palm/Fist brake                       |
+| **Pinch Zoom**           | Thumb + Index + Middle V-spread         | Continuous spread scaling (**Zoom Speed `0.3–3.0x`**) with lazy `Ctrl + Wheel` latch                     |
 | **3F / 4F Virtual Box**  | Pinky-Up (`3F`) or Index-Up (`4F`)      | `75 ms` fingertip box lock for `Alt+Tab`, Desktops, Media, Window Max/Min, or continuous **Volume** glide |
 
 ---
@@ -95,10 +95,10 @@ stateDiagram-v2
 
 | Crate                                | Responsibility                                                                                                                                                |
 | :----------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| [`crates/core`](crates/core)         | Config, One Euro filters, ballistics, 21-landmark geometry, and deterministic Gesture FSM (`#![forbid(unsafe_code)]`, zero OS deps)                           |
-| [`crates/vision`](crates/vision)     | ONNX Runtime (`ort`) inference, SSD palm anchor decoding, foreground-weighted & crowd-filtered palm selection, letterbox & affine ROI warping                 |
+| [`crates/core`](crates/core)         | Config, One Euro / Dwell / Landmark filters, ballistics, Personal Click fit, 21-landmark 2D+3D geometry, and Gesture FSM (`#![forbid(unsafe_code)]`, zero OS deps) |
+| [`crates/vision`](crates/vision)     | ONNX Runtime (`ort`) inference, SSD palm decoding, crowd-filtered palm selection, rigid-palm stabilized ROI warping & slot-swap recovery |
 | [`crates/platform`](crates/platform) | `nokhwa` camera mailbox, Win32 `SendInput`, Linux `evdev`/`uinput`, global hotkeys, Windows Touchpad Registry sync                                            |
-| [`crates/ui`](crates/ui)             | `eframe`/`egui` Monochrome Floating Studio 6-tab dashboard, uncropped 21-landmark live stage, 3-step calibration wizard, system tray                          |
+| [`crates/ui`](crates/ui)             | `eframe`/`egui` Monochrome Floating Studio 6-tab dashboard, uncropped 21-landmark live stage, 4-step calibration wizard, system tray                          |
 | [`crates/app`](crates/app)           | Runtime threads, camera recovery, `--doctor` diagnostics, safety panic/exit `release_all()` hooks, CLI (`--doctor`, `--headless`, `--config`, `--models-dir`) |
 
 ---

@@ -3,7 +3,8 @@ use eframe::egui;
 
 use crate::preview::PreviewCanvas;
 use crate::widgets::{
-    bento_card, bento_grid_2col, minimal_slider_f32, minimal_slider_u32, page_header, setting_row,
+    bento_card, bento_grid_2col, minimal_slider_f32, minimal_slider_u32, page_header,
+    pill_toggle_switch, setting_row,
 };
 
 pub fn show(ui: &mut egui::Ui, config: &mut AppConfig) -> bool {
@@ -105,6 +106,21 @@ pub fn show_with_pip(
                     );
                     setting_row(
                         ui,
+                        "Dwell Stabilization",
+                        Some("Calm stationary cursor tremor on tiny targets"),
+                        true,
+                        false,
+                        |ui| {
+                            *changed |= pill_toggle_switch(
+                                ui,
+                                &mut config.pointer.dwell_damping,
+                                "Dwell Stabilization",
+                            )
+                            .changed();
+                        },
+                    );
+                    setting_row(
+                        ui,
                         "Predictive Lead",
                         Some("Velocity-gated latency compensation"),
                         false,
@@ -174,6 +190,21 @@ pub fn show_with_pip(
                                 ui,
                                 &mut config.pointer.drag_hold_ms,
                                 100..=700,
+                                " ms",
+                            );
+                        },
+                    );
+                    setting_row(
+                        ui,
+                        "Double-Click Snap",
+                        Some("Rewinds micro-drift on repeat clicks (0 off)"),
+                        true,
+                        true,
+                        |ui| {
+                            *changed |= minimal_slider_u32(
+                                ui,
+                                &mut config.pointer.double_click_snap_ms,
+                                0..=800,
                                 " ms",
                             );
                         },
@@ -286,5 +317,65 @@ mod tests {
             has_tracking_card,
             "Pointer tab must render Tracking & Acceleration bento card"
         );
+    }
+
+    #[test]
+    fn pointer_tab_renders_double_click_snap_row() {
+        let mut cfg = AppConfig::default();
+        let preview = PreviewCanvas::default();
+        let snap = TelemetrySnapshot {
+            paused: true,
+            ..TelemetrySnapshot::default()
+        };
+        let mut pip_override = None;
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 640.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show_with_pip(ui, &mut cfg, &preview, &snap, true, &mut pip_override);
+            },
+        );
+        out.textures_delta.clear();
+        let has_snap = out.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Text(t) => t.galley.text().contains("Double-Click Snap"),
+            _ => false,
+        });
+        assert!(has_snap, "Pointer tab must render Double-Click Snap row");
+    }
+
+    #[test]
+    fn pointer_tab_renders_dwell_stabilization_row() {
+        let mut cfg = AppConfig::default();
+        let preview = PreviewCanvas::default();
+        let snap = TelemetrySnapshot {
+            paused: true,
+            ..TelemetrySnapshot::default()
+        };
+        let mut pip_override = None;
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 640.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show_with_pip(ui, &mut cfg, &preview, &snap, true, &mut pip_override);
+            },
+        );
+        out.textures_delta.clear();
+        let has_dwell = out.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Text(t) => t.galley.text().contains("Dwell Stabilization"),
+            _ => false,
+        });
+        assert!(has_dwell, "Pointer tab must render Dwell Stabilization row");
     }
 }

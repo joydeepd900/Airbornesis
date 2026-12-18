@@ -6,6 +6,7 @@ use crate::landmarks::{
     FingerCurlTracker, FingerPosture, HandLandmarks, INDEX_TIP, PINKY_TIP, PinchRatios,
 };
 use crate::math::{Vec2, clamp_finite};
+use crate::personal_click::PersonalClickProfile;
 use crate::ring_buffer::{MoveSample, RingBuffer};
 
 const HAND_LOST_FRAME_LIMIT: u32 = 3;
@@ -17,14 +18,21 @@ const FIST_ENTER_HOLD_S: f32 = 0.049;
 const FIST_EXIT_HOLD_S: f32 = 0.032;
 const FIST_UNCURL_RATIO: f32 = 1.12;
 const SCROLL_ENTER_HOLD_S: f32 = 0.090;
+const SCROLL_EXIT_GRACE_S: f32 = 0.080;
+const SCROLL_DEADZONE: f32 = 0.0004;
+const SCROLL_AXIS_LATCH_THRESHOLD: f32 = 0.005;
+const SCROLL_AXIS_BREAK_THRESHOLD: f32 = 0.030;
+const SCROLL_AXIS_BREAK_RATIO: f32 = 2.5;
 const ZOOM_ENTER_HOLD_S: f32 = 0.085;
+const ZOOM_EXIT_GRACE_S: f32 = 0.080;
+const ZOOM_IDLE_UNLATCH_S: f32 = 0.30;
 const SWIPE_ENTER_HOLD_S: f32 = 0.075;
 const SWIPE_EXIT_GRACE_S: f32 = 0.080;
 const SCROLL_AXIS_LOCK_RATIO: f32 = 2.2;
 const SCROLL_SCALE_UNITS: f32 = 1800.0;
 const ZOOM_SCALE_UNITS: f32 = 1800.0;
 const ZOOM_DETENT_UNITS: f32 = 120.0;
-const ZOOM_SPREAD_DEADBAND: f32 = 0.006;
+const ZOOM_REVERSE_HYSTERESIS_UNITS: f32 = 28.0;
 const INERTIA_MIN_UNITS_PER_S: f32 = 60.0;
 /// Normalized half-width of the locked virtual anchor box for fingertip swipes.
 pub const SWIPE_BOX_RADIUS: f32 = 0.11;
@@ -39,6 +47,12 @@ const SWIPE_COOLDOWN_S: f64 = 0.55;
 const PINCH_MASK_LEFT: u8 = 1 << 0;
 const PINCH_MASK_RIGHT: u8 = 1 << 1;
 const PINCH_MASK_MIDDLE: u8 = 1 << 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScrollAxis {
+    Horizontal,
+    Vertical,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SwipeBank {
@@ -118,19 +132,31 @@ impl SwipeBank {
 struct FramePose<'a> {
     lm: &'a HandLandmarks,
     anchor: Vec2,
+    raw_anchor: Vec2,
     dt: f32,
     postures: [FingerPosture; 4],
     ext_ratios: [f32; 4],
     pinch: PinchRatios,
+    raw_pinch: PinchRatios,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct PendingLeftData {
     start_time_s: f64,
     freeze_anchor: Vec2,
+    snap_origin: Option<Vec2>,
     drift_dx: i32,
     drift_dy: i32,
     lookback_abs: Option<Vec2>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LastClickSnap {
+    release_time_s: f64,
+    release_anchor: Vec2,
+    snap_abs: Option<Vec2>,
+    since_dx: i32,
+    since_dy: i32,
 }
 
 /// Deterministic finite-state machine implementing all touchpad-parity gestures.
@@ -147,20 +173,32 @@ pub struct GestureStateMachine {
     fist_enter_timer_s: f32,
     fist_exit_timer_s: f32,
     scroll_enter_timer_s: f32,
+    scroll_exit_timer_s: f32,
     zoom_enter_timer_s: f32,
+    zoom_exit_timer_s: f32,
     swipe_enter_timer_s: f32,
     pending_swipe_bank: Option<SwipeBank>,
     swipe_exit_timer_s: f32,
     pending_left: Option<PendingLeftData>,
+    last_click_snap: Option<LastClickSnap>,
+    personal_profile: Option<PersonalClickProfile>,
     secondary_pinch_start_s: f64,
     pinch_rearm_mask: u8,
+    scroll_anchor_filter: OneEuroFilter2D,
     prev_scroll_anchor: Vec2,
     scroll_rem: Vec2,
+    scroll_locked_axis: Option<ScrollAxis>,
+    scroll_axis_accum: Vec2,
+    scroll_cross_accum: f32,
+    scroll_main_since_cross: f32,
     inertia_vel: Vec2,
     inertia_rem: Vec2,
     zoom_spread_filter: ScalarOneEuroFilter,
     prev_zoom_spread: f32,
     zoom_rem: f32,
+    zoom_ctrl_held: bool,
+    zoom_idle_s: f32,
+    zoom_last_dir: i8,
     swipe_tip_filter: OneEuroFilter2D,
     swipe_origin: Vec2,
     swipe_cooldown_until_s: f64,
@@ -189,20 +227,39 @@ impl GestureStateMachine {
             fist_enter_timer_s: 0.0,
             fist_exit_timer_s: 0.0,
             scroll_enter_timer_s: 0.0,
+            scroll_exit_timer_s: 0.0,
             zoom_enter_timer_s: 0.0,
+            zoom_exit_timer_s: 0.0,
             swipe_enter_timer_s: 0.0,
             pending_swipe_bank: None,
             swipe_exit_timer_s: 0.0,
             pending_left: None,
+            last_click_snap: None,
+            personal_profile: None,
             secondary_pinch_start_s: 0.0,
             pinch_rearm_mask: 0,
+            scroll_anchor_filter: OneEuroFilter2D::new(OneEuroParams {
+                min_cutoff: 3.5,
+                beta: 0.25,
+                d_cutoff: 1.5,
+                lead_tau_s: 0.0,
+                lead_v0: 0.20,
+                lead_v1: 0.70,
+            }),
             prev_scroll_anchor: Vec2::ZERO,
             scroll_rem: Vec2::ZERO,
+            scroll_locked_axis: None,
+            scroll_axis_accum: Vec2::ZERO,
+            scroll_cross_accum: 0.0,
+            scroll_main_since_cross: 0.0,
             inertia_vel: Vec2::ZERO,
             inertia_rem: Vec2::ZERO,
             zoom_spread_filter: ScalarOneEuroFilter::new(2.8, 0.15, 1.0),
             prev_zoom_spread: 0.0,
             zoom_rem: 0.0,
+            zoom_ctrl_held: false,
+            zoom_idle_s: 0.0,
+            zoom_last_dir: 0,
             swipe_tip_filter: OneEuroFilter2D::new(OneEuroParams {
                 min_cutoff: 7.5,
                 beta: 1.5,
@@ -260,6 +317,15 @@ impl GestureStateMachine {
         SwipeBank::from_state(self.state).is_some() && self.volume_glide_active
     }
 
+    pub fn set_personal_profile(&mut self, profile: Option<PersonalClickProfile>) {
+        self.personal_profile = profile.filter(PersonalClickProfile::is_valid);
+    }
+
+    #[must_use]
+    pub const fn personal_profile(&self) -> Option<&PersonalClickProfile> {
+        self.personal_profile.as_ref()
+    }
+
     #[must_use]
     pub const fn ballistics(&self) -> &TouchpadBallistics {
         &self.ballistics
@@ -271,6 +337,19 @@ impl GestureStateMachine {
         &mut self,
         landmarks: Option<&HandLandmarks>,
         filtered_anchor: Vec2,
+        dt: f32,
+    ) -> ActionBatch {
+        let raw_anchor = landmarks.map_or(filtered_anchor, HandLandmarks::palm_anchor);
+        self.step_with_raw_anchor(landmarks, filtered_anchor, raw_anchor, dt)
+    }
+
+    /// Processes one frame with separate `filtered_anchor` (for cursor motion) and
+    /// `raw_anchor` (for dedicated zero-lead 2D scroll filtering).
+    pub fn step_with_raw_anchor(
+        &mut self,
+        landmarks: Option<&HandLandmarks>,
+        filtered_anchor: Vec2,
+        raw_anchor: Vec2,
         dt: f32,
     ) -> ActionBatch {
         let mut out = ActionBatch::new();
@@ -291,10 +370,16 @@ impl GestureStateMachine {
         } else {
             lm.palm_anchor()
         };
+        let raw_anchor = if raw_anchor.is_finite() {
+            raw_anchor
+        } else {
+            lm.palm_anchor()
+        };
 
         let ext_ratios = lm.finger_extension_ratios();
         let postures = self.curl_tracker.update(ext_ratios);
-        let pinch = lm.pinch_ratios();
+        let raw_pinch = lm.pinch_ratios();
+        let pinch = self.effective_pinch(lm, ext_ratios, raw_pinch);
 
         if self.state == GestureState::NoHand {
             self.state = GestureState::Tracking;
@@ -310,10 +395,12 @@ impl GestureStateMachine {
         let pose = FramePose {
             lm,
             anchor,
+            raw_anchor,
             dt,
             postures,
             ext_ratios,
             pinch,
+            raw_pinch,
         };
 
         match self.state {
@@ -377,15 +464,24 @@ impl GestureStateMachine {
         self.missing_frames = 0;
         self.reset_timers();
         self.pending_left = None;
+        self.last_click_snap = None;
         self.pinch_rearm_mask = 0;
         self.volume_glide_active = false;
         self.prev_volume_y = 0.0;
         self.volume_rem = 0.0;
         self.ballistics.reset();
         self.swipe_tip_filter.reset();
+        self.scroll_anchor_filter.reset();
+        self.scroll_locked_axis = None;
+        self.scroll_axis_accum = Vec2::ZERO;
+        self.scroll_cross_accum = 0.0;
+        self.scroll_main_since_cross = 0.0;
         self.curl_tracker.reset();
         self.move_history.clear();
         self.zoom_spread_filter.reset();
+        self.zoom_ctrl_held = false;
+        self.zoom_idle_s = 0.0;
+        self.zoom_last_dir = 0;
         self.stop_inertia();
         out
     }
@@ -394,10 +490,12 @@ impl GestureStateMachine {
         let FramePose {
             lm,
             anchor,
+            raw_anchor,
             dt,
             postures,
             ext_ratios,
             pinch,
+            raw_pinch,
         } = pose;
         self.clear_rearmed_pinches(pinch);
         let all_four_extended = Self::is_open_palm_brake(postures, ext_ratios);
@@ -421,7 +519,7 @@ impl GestureStateMachine {
         }
 
         // Zoom mode takes precedence over 2D Scroll and pinches when thumb + V-spread criteria hold.
-        if self.is_zoom_pose(lm, postures, pinch) {
+        if self.is_zoom_pose(lm, postures, raw_pinch) {
             self.stop_inertia();
             self.scroll_enter_timer_s = 0.0;
             self.swipe_enter_timer_s = 0.0;
@@ -429,9 +527,14 @@ impl GestureStateMachine {
             self.zoom_enter_timer_s += dt;
             if self.zoom_enter_timer_s >= ZOOM_ENTER_HOLD_S {
                 self.zoom_enter_timer_s = 0.0;
+                self.zoom_exit_timer_s = 0.0;
+                self.last_click_snap = None;
                 self.zoom_spread_filter.reset();
-                self.prev_zoom_spread = self.zoom_spread_filter.update(pinch.index, dt);
+                self.prev_zoom_spread = self.zoom_spread_filter.update(raw_pinch.index, dt);
                 self.zoom_rem = 0.0;
+                self.zoom_ctrl_held = false;
+                self.zoom_idle_s = 0.0;
+                self.zoom_last_dir = 0;
                 self.state = GestureState::ZoomActive;
                 return;
             }
@@ -445,8 +548,9 @@ impl GestureStateMachine {
         }
 
         // Thumb-agnostic 2D Scroll entry: strict Index+Middle extension prevents clenching-thumb pinches.
-        let scroll_pose = self.is_scroll_pose(lm, postures, pinch, ext_ratios);
-        let strict_scroll_entry = self.is_strict_scroll_entry_pose(lm, postures, pinch, ext_ratios);
+        let scroll_pose = self.is_scroll_pose(lm, postures, raw_pinch, ext_ratios);
+        let strict_scroll_entry =
+            self.is_strict_scroll_entry_pose(lm, postures, raw_pinch, ext_ratios);
         if !all_curled && (strict_scroll_entry || (self.scroll_enter_timer_s > 0.0 && scroll_pose))
         {
             self.swipe_enter_timer_s = 0.0;
@@ -455,8 +559,15 @@ impl GestureStateMachine {
             if self.scroll_enter_timer_s >= SCROLL_ENTER_HOLD_S {
                 self.stop_inertia();
                 self.scroll_enter_timer_s = 0.0;
-                self.prev_scroll_anchor = anchor;
+                self.scroll_exit_timer_s = 0.0;
+                self.last_click_snap = None;
+                self.scroll_anchor_filter.reset();
+                self.prev_scroll_anchor = self.scroll_anchor_filter.update(raw_anchor, dt, 1.0);
                 self.scroll_rem = Vec2::ZERO;
+                self.scroll_locked_axis = None;
+                self.scroll_axis_accum = Vec2::ZERO;
+                self.scroll_cross_accum = 0.0;
+                self.scroll_main_since_cross = 0.0;
                 self.state = GestureState::ScrollActive;
                 return;
             }
@@ -499,6 +610,7 @@ impl GestureStateMachine {
                 self.swipe_enter_timer_s += dt;
                 if self.swipe_enter_timer_s >= SWIPE_ENTER_HOLD_S {
                     self.reset_timers();
+                    self.last_click_snap = None;
                     self.swipe_origin = tip_anchor;
                     self.volume_glide_active = false;
                     self.prev_volume_y = tip_anchor.y;
@@ -537,11 +649,13 @@ impl GestureStateMachine {
                     return;
                 }
                 MouseButton::Right => {
+                    self.last_click_snap = None;
                     self.secondary_pinch_start_s = self.now_s;
                     self.state = GestureState::RightPinchPending;
                     return;
                 }
                 MouseButton::Middle => {
+                    self.last_click_snap = None;
                     self.secondary_pinch_start_s = self.now_s;
                     self.state = GestureState::MiddlePinchPending;
                     return;
@@ -591,6 +705,8 @@ impl GestureStateMachine {
             postures,
             ext_ratios,
             pinch,
+            raw_pinch,
+            ..
         } = pose;
         let Some(pending) = self.pending_left else {
             self.state = GestureState::Tracking;
@@ -599,13 +715,15 @@ impl GestureStateMachine {
 
         if postures.iter().all(|&p| p == FingerPosture::Curled) {
             self.pending_left = None;
+            self.last_click_snap = None;
             self.arm_pinch_rearm_mask(pinch);
             self.enter_fist_clutch();
             return;
         }
 
-        if self.is_strict_scroll_entry_pose(lm, postures, pinch, ext_ratios) {
+        if self.is_strict_scroll_entry_pose(lm, postures, raw_pinch, ext_ratios) {
             self.pending_left = None;
+            self.last_click_snap = None;
             self.arm_pinch_rearm_mask(pinch);
             self.ballistics.reset();
             let _ = self.ballistics.update(anchor, dt);
@@ -615,6 +733,7 @@ impl GestureStateMachine {
 
         if self.detect_swipe_entry_bank(postures, ext_ratios).is_some() {
             self.pending_left = None;
+            self.last_click_snap = None;
             self.arm_pinch_rearm_mask(pinch);
             self.ballistics.reset();
             let _ = self.ballistics.update(anchor, dt);
@@ -630,6 +749,21 @@ impl GestureStateMachine {
             self.emit_lookback_rewind(pending, out);
             out.push(ActionEvent::MouseDown(MouseButton::Left));
             out.push(ActionEvent::MouseUp(MouseButton::Left));
+            let snap_origin = pending.snap_origin.unwrap_or(pending.freeze_anchor);
+            let snap_abs = pending
+                .lookback_abs
+                .or_else(|| Some(self.active_zone.map(snap_origin)));
+            self.last_click_snap = if self.config.pointer.double_click_snap_ms > 0 {
+                Some(LastClickSnap {
+                    release_time_s: self.now_s,
+                    release_anchor: snap_origin,
+                    snap_abs,
+                    since_dx: 0,
+                    since_dy: 0,
+                })
+            } else {
+                None
+            };
             self.pending_left = None;
             self.ballistics.reset();
             let _ = self.ballistics.update(anchor, dt);
@@ -643,6 +777,7 @@ impl GestureStateMachine {
             self.emit_lookback_rewind(pending, out);
             out.push(ActionEvent::MouseDown(MouseButton::Left));
             self.pending_left = None;
+            self.last_click_snap = None;
             self.ballistics.reset();
             let _ = self.ballistics.update(anchor, dt);
             self.state = GestureState::LeftDragging;
@@ -679,6 +814,8 @@ impl GestureStateMachine {
             postures,
             ext_ratios,
             pinch,
+            raw_pinch,
+            ..
         } = pose;
         if postures.iter().all(|&p| p == FingerPosture::Curled) {
             self.arm_pinch_rearm_mask(pinch);
@@ -686,7 +823,7 @@ impl GestureStateMachine {
             return;
         }
 
-        if self.is_strict_scroll_entry_pose(lm, postures, pinch, ext_ratios) {
+        if self.is_strict_scroll_entry_pose(lm, postures, raw_pinch, ext_ratios) {
             self.arm_pinch_rearm_mask(pinch);
             self.ballistics.reset();
             let _ = self.ballistics.update(anchor, dt);
@@ -719,43 +856,156 @@ impl GestureStateMachine {
         }
     }
 
+    fn exit_scroll_to_tracking(
+        &mut self,
+        anchor: Vec2,
+        dt: f32,
+        pinch: PinchRatios,
+        postures: [FingerPosture; 4],
+        ext_ratios: [f32; 4],
+        force_stop_inertia: bool,
+    ) {
+        self.arm_pinch_rearm_mask(pinch);
+        self.ballistics.reset();
+        let _ = self.ballistics.update(anchor, dt);
+        self.scroll_anchor_filter.reset();
+        self.scroll_rem = Vec2::ZERO;
+        self.scroll_exit_timer_s = 0.0;
+        self.scroll_locked_axis = None;
+        self.scroll_axis_accum = Vec2::ZERO;
+        self.scroll_cross_accum = 0.0;
+        self.scroll_main_since_cross = 0.0;
+        let all_curled = postures.iter().all(|&p| p == FingerPosture::Curled);
+        if force_stop_inertia
+            || !self.config.gestures.scroll_inertia
+            || Self::is_open_palm_brake(postures, ext_ratios)
+            || all_curled
+        {
+            self.stop_inertia();
+        }
+        self.state = GestureState::Tracking;
+    }
+
+    fn apply_scroll_axis_lock(&mut self, dp: Vec2) -> Vec2 {
+        if !self.config.gestures.scroll_axis_lock {
+            return dp;
+        }
+        let ax = dp.x.abs();
+        let ay = dp.y.abs();
+        if self.scroll_locked_axis.is_none() {
+            self.scroll_axis_accum += Vec2::new(ax, ay);
+            if self.scroll_axis_accum.y >= SCROLL_AXIS_LATCH_THRESHOLD
+                && self.scroll_axis_accum.y > SCROLL_AXIS_LOCK_RATIO * self.scroll_axis_accum.x
+            {
+                self.scroll_locked_axis = Some(ScrollAxis::Vertical);
+                self.scroll_cross_accum = 0.0;
+                self.scroll_main_since_cross = 0.0;
+            } else if self.scroll_axis_accum.x >= SCROLL_AXIS_LATCH_THRESHOLD
+                && self.scroll_axis_accum.x > SCROLL_AXIS_LOCK_RATIO * self.scroll_axis_accum.y
+            {
+                self.scroll_locked_axis = Some(ScrollAxis::Horizontal);
+                self.scroll_cross_accum = 0.0;
+                self.scroll_main_since_cross = 0.0;
+            }
+        }
+
+        match self.scroll_locked_axis {
+            None => {
+                if ay > SCROLL_AXIS_LOCK_RATIO * ax {
+                    Vec2::new(0.0, dp.y)
+                } else if ax > SCROLL_AXIS_LOCK_RATIO * ay {
+                    Vec2::new(dp.x, 0.0)
+                } else {
+                    dp
+                }
+            }
+            Some(axis) => {
+                let (main_mag, cross_mag, orth_axis) = match axis {
+                    ScrollAxis::Vertical => (ay, ax, ScrollAxis::Horizontal),
+                    ScrollAxis::Horizontal => (ax, ay, ScrollAxis::Vertical),
+                };
+                if main_mag > SCROLL_AXIS_BREAK_RATIO * cross_mag && cross_mag < 0.003 {
+                    self.scroll_cross_accum = 0.0;
+                    self.scroll_main_since_cross = 0.0;
+                } else {
+                    self.scroll_cross_accum += cross_mag;
+                    self.scroll_main_since_cross += main_mag;
+                    if self.scroll_cross_accum >= SCROLL_AXIS_BREAK_THRESHOLD
+                        && self.scroll_cross_accum
+                            > SCROLL_AXIS_BREAK_RATIO * self.scroll_main_since_cross
+                    {
+                        self.scroll_locked_axis = Some(orth_axis);
+                        self.scroll_axis_accum = Vec2::ZERO;
+                        self.scroll_cross_accum = 0.0;
+                        self.scroll_main_since_cross = 0.0;
+                        return match orth_axis {
+                            ScrollAxis::Vertical => Vec2::new(0.0, dp.y),
+                            ScrollAxis::Horizontal => Vec2::new(dp.x, 0.0),
+                        };
+                    }
+                }
+                match axis {
+                    ScrollAxis::Vertical => Vec2::new(0.0, dp.y),
+                    ScrollAxis::Horizontal => Vec2::new(dp.x, 0.0),
+                }
+            }
+        }
+    }
+
     fn step_scroll_active(&mut self, pose: FramePose<'_>, out: &mut ActionBatch) {
         let FramePose {
             lm,
             anchor,
+            raw_anchor,
             dt,
             postures,
             ext_ratios,
             pinch,
+            raw_pinch,
         } = pose;
-        if !self.is_scroll_pose(lm, postures, pinch, ext_ratios)
-            || self.is_zoom_pose(lm, postures, pinch)
+        let all_curled = postures.iter().all(|&p| p == FingerPosture::Curled);
+        let open_palm = Self::is_open_palm_brake(postures, ext_ratios);
+        let fingers_lowered =
+            postures[0] != FingerPosture::Extended && postures[1] != FingerPosture::Extended;
+        let switching_to_zoom = self.is_zoom_pose_from_scroll(lm, postures, raw_pinch);
+        if !self.config.gestures.enable_scroll
+            || open_palm
+            || all_curled
+            || fingers_lowered
+            || switching_to_zoom
         {
-            self.arm_pinch_rearm_mask(pinch);
-            self.ballistics.reset();
-            let _ = self.ballistics.update(anchor, dt);
-            self.scroll_rem = Vec2::ZERO;
-            let all_curled = postures.iter().all(|&p| p == FingerPosture::Curled);
-            if !self.config.gestures.scroll_inertia
-                || Self::is_open_palm_brake(postures, ext_ratios)
-                || all_curled
-            {
-                self.stop_inertia();
-            }
-            self.state = GestureState::Tracking;
+            self.exit_scroll_to_tracking(
+                anchor,
+                dt,
+                pinch,
+                postures,
+                ext_ratios,
+                switching_to_zoom,
+            );
             return;
         }
 
-        let mut dp = anchor - self.prev_scroll_anchor;
-        self.prev_scroll_anchor = anchor;
-
-        if self.config.gestures.scroll_axis_lock {
-            if dp.y.abs() > SCROLL_AXIS_LOCK_RATIO * dp.x.abs() {
-                dp.x = 0.0;
-            } else if dp.x.abs() > SCROLL_AXIS_LOCK_RATIO * dp.y.abs() {
-                dp.y = 0.0;
+        if !self.is_scroll_active_pose(postures, ext_ratios) {
+            self.scroll_exit_timer_s += dt;
+            if self.scroll_exit_timer_s >= SCROLL_EXIT_GRACE_S {
+                self.exit_scroll_to_tracking(anchor, dt, pinch, postures, ext_ratios, false);
             }
+            return;
         }
+        self.scroll_exit_timer_s = 0.0;
+
+        let scroll_anchor = self
+            .scroll_anchor_filter
+            .update(raw_anchor, dt, lm.confidence);
+        let raw_dp = scroll_anchor - self.prev_scroll_anchor;
+        let d = raw_dp.length();
+        if !d.is_finite() || d <= SCROLL_DEADZONE {
+            return;
+        }
+        let dp_follower = raw_dp * ((d - SCROLL_DEADZONE) / d);
+        self.prev_scroll_anchor += dp_follower;
+
+        let dp = self.apply_scroll_axis_lock(dp_follower);
 
         // Image coordinates have +y downward and +x rightward.
         // Natural scrolling: hand UP (dp.y < 0) -> content UP -> wheel down (negative dy_hi_res);
@@ -773,8 +1023,8 @@ impl GestureStateMachine {
 
         self.scroll_rem.x += raw_x;
         self.scroll_rem.y += raw_y;
-        let dx_hi_res = self.scroll_rem.x.round() as i32;
-        let dy_hi_res = self.scroll_rem.y.round() as i32;
+        let dx_hi_res = self.scroll_rem.x.trunc() as i32;
+        let dy_hi_res = self.scroll_rem.y.trunc() as i32;
         self.scroll_rem.x -= dx_hi_res as f32;
         self.scroll_rem.y -= dy_hi_res as f32;
 
@@ -792,6 +1042,28 @@ impl GestureStateMachine {
         }
     }
 
+    fn exit_zoom_to_tracking(
+        &mut self,
+        anchor: Vec2,
+        dt: f32,
+        pinch: PinchRatios,
+        out: &mut ActionBatch,
+    ) {
+        if self.zoom_ctrl_held {
+            out.push(ActionEvent::ZoomModifier(false));
+            self.zoom_ctrl_held = false;
+        }
+        self.zoom_idle_s = 0.0;
+        self.zoom_last_dir = 0;
+        self.zoom_exit_timer_s = 0.0;
+        self.arm_pinch_rearm_mask(pinch);
+        self.ballistics.reset();
+        let _ = self.ballistics.update(anchor, dt);
+        self.zoom_spread_filter.reset();
+        self.zoom_rem = 0.0;
+        self.state = GestureState::Tracking;
+    }
+
     fn step_zoom_active(&mut self, pose: FramePose<'_>, out: &mut ActionBatch) {
         let FramePose {
             lm,
@@ -800,36 +1072,75 @@ impl GestureStateMachine {
             postures,
             ext_ratios,
             pinch,
+            raw_pinch,
+            ..
         } = pose;
+        let all_curled = postures.iter().all(|&p| p == FingerPosture::Curled);
+        let open_palm = Self::is_open_palm_brake(postures, ext_ratios);
+        if !self.config.gestures.enable_zoom || open_palm || all_curled {
+            self.exit_zoom_to_tracking(anchor, dt, pinch, out);
+            return;
+        }
+
         let zoom_broken = postures[0] != FingerPosture::Extended
             || postures[1] != FingerPosture::Extended
             || ext_ratios[2] > 1.15
             || ext_ratios[3] > 1.15
             || lm.index_middle_spread() <= 0.22;
 
-        if zoom_broken || !self.config.gestures.enable_zoom {
-            self.arm_pinch_rearm_mask(pinch);
-            self.ballistics.reset();
-            let _ = self.ballistics.update(anchor, dt);
-            self.zoom_spread_filter.reset();
-            self.zoom_rem = 0.0;
-            self.state = GestureState::Tracking;
+        if zoom_broken {
+            self.zoom_exit_timer_s += dt;
+            if self.zoom_exit_timer_s >= ZOOM_EXIT_GRACE_S {
+                self.exit_zoom_to_tracking(anchor, dt, pinch, out);
+            }
             return;
         }
+        self.zoom_exit_timer_s = 0.0;
 
-        let smoothed_spread = self.zoom_spread_filter.update(pinch.index, dt);
+        let smoothed_spread = self.zoom_spread_filter.update(raw_pinch.index, dt);
         let delta_spread = smoothed_spread - self.prev_zoom_spread;
         self.prev_zoom_spread = smoothed_spread;
-        if delta_spread.abs() < ZOOM_SPREAD_DEADBAND {
-            return;
+        let scaled_delta = delta_spread * ZOOM_SCALE_UNITS * self.config.gestures.zoom_speed;
+        if scaled_delta.is_finite() {
+            self.zoom_rem += scaled_delta;
         }
 
-        self.zoom_rem += delta_spread * ZOOM_SCALE_UNITS;
-        let detents = (self.zoom_rem / ZOOM_DETENT_UNITS).trunc() as i32;
+        let pos_thresh = ZOOM_DETENT_UNITS
+            + if self.zoom_last_dir < 0 {
+                ZOOM_REVERSE_HYSTERESIS_UNITS
+            } else {
+                0.0
+            };
+        let neg_thresh = -(ZOOM_DETENT_UNITS
+            + if self.zoom_last_dir > 0 {
+                ZOOM_REVERSE_HYSTERESIS_UNITS
+            } else {
+                0.0
+            });
+        let detents = if self.zoom_rem >= pos_thresh || self.zoom_rem <= neg_thresh {
+            (self.zoom_rem / ZOOM_DETENT_UNITS).trunc() as i32
+        } else {
+            0
+        };
         if detents != 0 {
+            self.zoom_last_dir = if detents > 0 { 1 } else { -1 };
             let delta_hi_res = detents * (ZOOM_DETENT_UNITS as i32);
             self.zoom_rem -= delta_hi_res as f32;
+            if !self.zoom_ctrl_held {
+                out.push(ActionEvent::ZoomModifier(true));
+                self.zoom_ctrl_held = true;
+            }
+            self.zoom_idle_s = 0.0;
             out.push(ActionEvent::ZoomWheel { delta_hi_res });
+        } else if self.zoom_ctrl_held {
+            self.zoom_idle_s += dt;
+            if self.zoom_idle_s >= ZOOM_IDLE_UNLATCH_S {
+                out.push(ActionEvent::ZoomModifier(false));
+                self.zoom_ctrl_held = false;
+                self.zoom_idle_s = 0.0;
+                self.zoom_rem = 0.0;
+                self.zoom_last_dir = 0;
+            }
         }
     }
 
@@ -874,6 +1185,7 @@ impl GestureStateMachine {
             postures,
             ext_ratios,
             pinch,
+            ..
         } = pose;
         let (enabled, horiz_action, vert_action) = bank.bank_config(&self.config);
         let horiz_enabled = !matches!(horiz_action, SwipeHorizontalAction::Disabled);
@@ -977,6 +1289,10 @@ impl GestureStateMachine {
                     dx,
                     dy,
                 });
+                if let Some(snap) = &mut self.last_click_snap {
+                    snap.since_dx = snap.since_dx.saturating_add(dx);
+                    snap.since_dy = snap.since_dy.saturating_add(dy);
+                }
                 if dx != 0 || dy != 0 {
                     out.push(ActionEvent::MoveRelative { dx, dy });
                 }
@@ -998,6 +1314,24 @@ impl GestureStateMachine {
     }
 
     fn capture_lookback(&self, freeze_anchor: Vec2) -> PendingLeftData {
+        if self.config.pointer.double_click_snap_ms > 0
+            && let Some(snap) = self.last_click_snap
+        {
+            let elapsed_ms = (self.now_s - snap.release_time_s) * 1000.0;
+            if elapsed_ms <= self.config.pointer.double_click_snap_ms as f64
+                && freeze_anchor.distance(snap.release_anchor) <= 0.035
+            {
+                return PendingLeftData {
+                    start_time_s: self.now_s,
+                    freeze_anchor,
+                    snap_origin: Some(snap.release_anchor),
+                    drift_dx: snap.since_dx.clamp(-32, 32),
+                    drift_dy: snap.since_dy.clamp(-32, 32),
+                    lookback_abs: snap.snap_abs,
+                };
+            }
+        }
+
         let lookback_s = self.config.pointer.click_lookback_ms as f64 * 0.001;
         let window_start = self.now_s - lookback_s;
 
@@ -1018,6 +1352,7 @@ impl GestureStateMachine {
         PendingLeftData {
             start_time_s: self.now_s,
             freeze_anchor,
+            snap_origin: None,
             drift_dx: drift_dx.clamp(-LOOKBACK_CLAMP_PX, LOOKBACK_CLAMP_PX),
             drift_dy: drift_dy.clamp(-LOOKBACK_CLAMP_PX, LOOKBACK_CLAMP_PX),
             lookback_abs,
@@ -1076,6 +1411,7 @@ impl GestureStateMachine {
 
     fn enter_fist_clutch(&mut self) {
         self.state = GestureState::FistClutch;
+        self.last_click_snap = None;
         self.reset_timers();
         self.volume_glide_active = false;
         self.prev_volume_y = 0.0;
@@ -1094,7 +1430,9 @@ impl GestureStateMachine {
         self.fist_enter_timer_s = 0.0;
         self.fist_exit_timer_s = 0.0;
         self.scroll_enter_timer_s = 0.0;
+        self.scroll_exit_timer_s = 0.0;
         self.zoom_enter_timer_s = 0.0;
+        self.zoom_exit_timer_s = 0.0;
         self.swipe_enter_timer_s = 0.0;
         self.pending_swipe_bank = None;
         self.swipe_exit_timer_s = 0.0;
@@ -1119,6 +1457,63 @@ impl GestureStateMachine {
 
     fn middle_exit_ratio(&self) -> f32 {
         (self.config.gestures.pinch_exit_ratio - 0.02).clamp(0.15, 0.73)
+    }
+
+    fn effective_pinch(
+        &self,
+        lm: &HandLandmarks,
+        ext_ratios: [f32; 4],
+        raw_pinch: PinchRatios,
+    ) -> PinchRatios {
+        let in_left_hold = matches!(
+            self.state,
+            GestureState::LeftPinchPending | GestureState::LeftDragging
+        );
+        let mut idx = if self.config.gestures.tilt_pinch_assist {
+            lm.tilt_assisted_left_pinch_ratio_for_state(
+                ext_ratios,
+                raw_pinch.middle,
+                self.config.gestures.pinch_enter_ratio,
+                self.config.gestures.pinch_exit_ratio,
+                in_left_hold,
+            )
+        } else {
+            raw_pinch.index
+        };
+        if let Some(profile) = &self.personal_profile {
+            let not_curled_fist = ext_ratios.iter().any(|&r| r > 0.98);
+            let scroll_or_zoom_inactive = !(ext_ratios[0] > 1.15
+                && ext_ratios[1] > 1.15
+                && ext_ratios[2] < 1.05
+                && ext_ratios[3] < 1.05);
+            let secondary_safe = raw_pinch.middle >= self.middle_enter_ratio() + 0.04
+                && raw_pinch.ring >= self.middle_enter_ratio() + 0.04
+                && !matches!(
+                    self.state,
+                    GestureState::RightPinchPending | GestureState::MiddlePinchPending
+                );
+            if not_curled_fist
+                && scroll_or_zoom_inactive
+                && secondary_safe
+                && raw_pinch.index < 0.62
+            {
+                let probs = profile.predict_probs(lm);
+                if in_left_hold {
+                    if probs[1] >= 0.45 && probs[1] > probs[2] + 0.15 {
+                        idx = idx.min((self.config.gestures.pinch_exit_ratio - 0.05).max(0.05));
+                    }
+                } else if probs[1] >= 0.78
+                    && probs[1] - probs[2] >= 0.35
+                    && probs[1] - probs[0] >= 0.30
+                {
+                    idx = idx.min((self.config.gestures.pinch_enter_ratio - 0.05).max(0.05));
+                }
+            }
+        }
+        PinchRatios {
+            index: idx,
+            ..raw_pinch
+        }
     }
 
     fn arm_pinch_rearm_mask(&mut self, pinch: PinchRatios) {
@@ -1220,6 +1615,16 @@ impl GestureStateMachine {
         pose_ok && !forming_zoom_spread
     }
 
+    fn is_scroll_active_pose(&self, postures: [FingerPosture; 4], ext_ratios: [f32; 4]) -> bool {
+        self.config.gestures.enable_scroll
+            && postures[0] == FingerPosture::Extended
+            && postures[1] == FingerPosture::Extended
+            && postures[2] == FingerPosture::Curled
+            && postures[3] == FingerPosture::Curled
+            && ext_ratios[2] <= 1.10
+            && ext_ratios[3] <= 1.10
+    }
+
     fn is_strict_scroll_entry_pose(
         &self,
         lm: &HandLandmarks,
@@ -1230,6 +1635,15 @@ impl GestureStateMachine {
         self.is_scroll_pose(lm, postures, pinch, ext_ratios)
             && ext_ratios[0] > 1.22
             && ext_ratios[1] > 1.22
+    }
+
+    fn is_zoom_pose_from_scroll(
+        &self,
+        lm: &HandLandmarks,
+        postures: [FingerPosture; 4],
+        pinch: PinchRatios,
+    ) -> bool {
+        self.is_zoom_pose(lm, postures, pinch) && lm.index_middle_spread() > 0.38
     }
 
     fn is_zoom_pose(

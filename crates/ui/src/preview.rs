@@ -335,15 +335,8 @@ impl PreviewCanvas {
                 );
                 painter.circle_filled(anchor_pos, 4.5, ACCENT_WHITE);
 
-                let pinch = lm.pinch_ratios();
                 let idx_pos = to_screen(lm.points[8].x, lm.points[8].y);
-                let ring_stroke = if pinch.index < config.gestures.pinch_enter_ratio {
-                    Stroke::new(2.2, ACCENT_WHITE)
-                } else if pinch.index < config.gestures.pinch_exit_ratio {
-                    Stroke::new(1.8, BADGE_TEXT)
-                } else {
-                    Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 255, 255, 160))
-                };
+                let ring_stroke = index_pinch_ring_stroke(lm, config, telemetry.gesture_state);
                 painter.circle_stroke(idx_pos, 10.5, Stroke::new(3.0, dark_casing));
                 painter.circle_stroke(idx_pos, 10.5, ring_stroke);
             }
@@ -569,6 +562,36 @@ pub(crate) fn draw_dashed_rect(painter: &egui::Painter, rect: Rect, stroke: Stro
     }
 }
 
+fn index_pinch_ring_stroke(
+    lm: &HandLandmarks,
+    config: &AppConfig,
+    gesture_state: GestureState,
+) -> Stroke {
+    let active_left = matches!(
+        gesture_state,
+        GestureState::LeftPinchPending | GestureState::LeftDragging
+    );
+    let pinch = lm.pinch_ratios();
+    let effective_idx = if config.gestures.tilt_pinch_assist {
+        lm.tilt_assisted_left_pinch_ratio_for_state(
+            lm.finger_extension_ratios(),
+            pinch.middle,
+            config.gestures.pinch_enter_ratio,
+            config.gestures.pinch_exit_ratio,
+            active_left,
+        )
+    } else {
+        pinch.index
+    };
+    if active_left || effective_idx < config.gestures.pinch_enter_ratio {
+        Stroke::new(2.2, ACCENT_WHITE)
+    } else if effective_idx < config.gestures.pinch_exit_ratio {
+        Stroke::new(1.8, BADGE_TEXT)
+    } else {
+        Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 255, 255, 160))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -682,5 +705,47 @@ mod tests {
             detail_galley.rect.width(),
             stage_rect.width()
         );
+    }
+
+    #[test]
+    fn pinch_ring_highlights_on_left_state_or_tilt_assist() {
+        use airbornesis_core::Vec3;
+
+        let mut cfg = AppConfig::default();
+        cfg.gestures.tilt_pinch_assist = false;
+
+        let mut lm = HandLandmarks {
+            confidence: 0.96,
+            ..Default::default()
+        };
+        lm.points[0] = Vec3::new(0.50, 0.70, 0.0);
+        lm.points[9] = Vec3::new(0.50, 0.50, 0.0); // 0.20 scale
+        lm.points[4] = Vec3::new(0.37, 0.44, 0.0);
+        lm.points[6] = Vec3::new(0.45, 0.46, 0.0);
+        lm.points[8] = Vec3::new(0.45, 0.44, 0.0); // xy_idx = 0.40 (> exit 0.38, < foreshortened 0.42)
+        lm.points[12] = Vec3::new(0.50, 0.30, 0.0);
+        lm.points[16] = Vec3::new(0.55, 0.33, 0.0);
+        lm.points[20] = Vec3::new(0.60, 0.38, 0.0);
+
+        let mut wp = [Vec3::ZERO; 21];
+        wp[0] = Vec3::new(0.0, 0.05, 0.0);
+        wp[9] = Vec3::new(0.0, -0.05, 0.0);
+        wp[4] = Vec3::new(0.0, 0.0, 0.0);
+        wp[8] = Vec3::new(0.022, 0.0, 0.0); // wp.index = 0.22 < 0.28
+        wp[12] = Vec3::new(0.09, -0.08, 0.0);
+        lm.world_points = Some(wp);
+
+        // Tracking + assist disabled -> raw 0.45 > exit -> muted ring.
+        let muted = index_pinch_ring_stroke(&lm, &cfg, GestureState::Tracking);
+        assert_eq!(muted.width, 1.5);
+
+        // Active calibrated Left click/drag state -> solid ACCENT_WHITE ring regardless of raw ratio.
+        let calibrated_left = index_pinch_ring_stroke(&lm, &cfg, GestureState::LeftDragging);
+        assert_eq!(calibrated_left, Stroke::new(2.2, ACCENT_WHITE));
+
+        // Heuristic tilt_pinch_assist enabled -> solid ACCENT_WHITE ring even in Tracking.
+        cfg.gestures.tilt_pinch_assist = true;
+        let tilt_left = index_pinch_ring_stroke(&lm, &cfg, GestureState::Tracking);
+        assert_eq!(tilt_left, Stroke::new(2.2, ACCENT_WHITE));
     }
 }

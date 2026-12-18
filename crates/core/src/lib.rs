@@ -11,6 +11,7 @@ pub mod filter;
 pub mod gesture_fsm;
 pub mod landmarks;
 pub mod math;
+pub mod personal_click;
 pub mod pipeline;
 pub mod ring_buffer;
 
@@ -27,13 +28,20 @@ pub use config::{
     GeneralConfig, GesturesConfig, LinuxWorkspaceShortcut, PointerConfig, PointerMode,
     SwipeHorizontalAction, SwipeVerticalAction,
 };
-pub use filter::{OneEuroFilter2D, OneEuroParams, PointerFilter, ScalarOneEuroFilter};
+pub use filter::{
+    DwellPointerFilter, LandmarkOneEuroFilter, OneEuroFilter2D, OneEuroParams, PointerFilter,
+    ScalarOneEuroFilter,
+};
 pub use gesture_fsm::{
     GestureStateMachine, PINKY_SWIPE_BOX_RADIUS, PINKY_VOLUME_ENGAGE_RADIUS,
     PINKY_VOLUME_STEP_DIST, SWIPE_BOX_RADIUS,
 };
 pub use landmarks::{Finger, FingerCurlTracker, FingerPosture, HandLandmarks, PinchRatios};
 pub use math::{Vec2, Vec3, clamp_finite, smoothstep};
+pub use personal_click::{
+    CalibrationFitError, CalibrationFitSummary, MIN_CALIBRATION_SAMPLES_PER_CLASS,
+    PERSONAL_FEATURE_DIM, PersonalClickProfile, extract_click_features, fit_personal_click_profile,
+};
 pub use pipeline::CorePipeline;
 pub use ring_buffer::{MoveSample, RingBuffer};
 

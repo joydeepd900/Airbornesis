@@ -12,7 +12,10 @@ use evdev::{
 };
 
 use crate::error::PlatformError;
-use crate::input::{InputInjector, LegacyWheelAccumulator, UinputHealth, normalized_to_u16};
+use crate::input::{
+    InputInjector, LegacyWheelAccumulator, UinputHealth, apply_zoom_ctrl_transition,
+    normalized_to_u16,
+};
 
 const BTN_LEFT_BIT: u8 = 1 << 0;
 const BTN_RIGHT_BIT: u8 = 1 << 1;
@@ -127,6 +130,27 @@ impl LinuxInputInjector {
         self.rel_device
             .emit(events)
             .map_err(|err| PlatformError::InputSend(err.to_string()))
+    }
+
+    fn emit_zoom_wheel_only(&mut self, delta_hi_res: i32) -> Result<(), PlatformError> {
+        let (_, legacy_y) = self.wheel_acc.push(0, delta_hi_res);
+        let mut events = [InputEvent::new(0, 0, 0); 2];
+        events[0] = InputEvent::new(
+            EventType::RELATIVE.0,
+            RelativeAxisCode::REL_WHEEL_HI_RES.0,
+            delta_hi_res,
+        );
+        let count = if legacy_y != 0 {
+            events[1] = InputEvent::new(
+                EventType::RELATIVE.0,
+                RelativeAxisCode::REL_WHEEL.0,
+                legacy_y,
+            );
+            2
+        } else {
+            1
+        };
+        self.emit_rel(&events[..count])
     }
 }
 
@@ -295,36 +319,47 @@ impl InputInjector for LinuxInputInjector {
         if delta_hi_res == 0 {
             return Ok(());
         }
+        if (self.held_modifiers & MOD_CTRL_BIT) != 0 {
+            return self.emit_zoom_wheel_only(delta_hi_res);
+        }
         self.held_modifiers |= MOD_CTRL_BIT;
-        let (_, legacy_y) = self.wheel_acc.push(0, delta_hi_res);
-        let mut events = Vec::with_capacity(4);
-        events.push(InputEvent::new(
+        self.emit_rel(&[InputEvent::new(
             EventType::KEY.0,
             KeyCode::KEY_LEFTCTRL.0,
             1,
-        ));
-        events.push(InputEvent::new(
-            EventType::RELATIVE.0,
-            RelativeAxisCode::REL_WHEEL_HI_RES.0,
-            delta_hi_res,
-        ));
-        if legacy_y != 0 {
-            events.push(InputEvent::new(
-                EventType::RELATIVE.0,
-                RelativeAxisCode::REL_WHEEL.0,
-                legacy_y,
-            ));
-        }
-        events.push(InputEvent::new(
+        )])?;
+        thread::sleep(Duration::from_millis(4));
+        self.emit_zoom_wheel_only(delta_hi_res)?;
+        thread::sleep(Duration::from_millis(4));
+        let res = self.emit_rel(&[InputEvent::new(
             EventType::KEY.0,
             KeyCode::KEY_LEFTCTRL.0,
             0,
-        ));
-        let res = self.emit_rel(&events);
+        )]);
         if res.is_ok() {
             self.held_modifiers &= !MOD_CTRL_BIT;
         }
         res
+    }
+
+    fn set_zoom_modifier(&mut self, held: bool) -> Result<(), PlatformError> {
+        let rel_device = &mut self.rel_device;
+        apply_zoom_ctrl_transition(
+            &mut self.held_modifiers,
+            MOD_CTRL_BIT,
+            held,
+            |down| {
+                let events = [InputEvent::new(
+                    EventType::KEY.0,
+                    KeyCode::KEY_LEFTCTRL.0,
+                    i32::from(down),
+                )];
+                rel_device
+                    .emit(&events)
+                    .map_err(|err| PlatformError::InputSend(err.to_string()))
+            },
+            || thread::sleep(Duration::from_millis(4)),
+        )
     }
 
     fn release_all(&mut self) {
@@ -545,5 +580,32 @@ mod tests {
         assert_eq!(modifier_bit(VirtualKey::Alt), MOD_ALT_BIT);
         assert_eq!(modifier_bit(VirtualKey::Shift), MOD_SHIFT_BIT);
         assert_eq!(modifier_bit(VirtualKey::PageDown), 0);
+    }
+
+    #[test]
+    fn linux_zoom_modifier_tracks_ctrl_bit_for_release_all() {
+        let mut held = 0u8;
+        assert!(crate::input::sync_zoom_ctrl_bit(
+            &mut held,
+            MOD_CTRL_BIT,
+            true
+        ));
+        assert_ne!(held & MOD_CTRL_BIT, 0);
+        assert!(!crate::input::sync_zoom_ctrl_bit(
+            &mut held,
+            MOD_CTRL_BIT,
+            true
+        ));
+        assert!(crate::input::sync_zoom_ctrl_bit(
+            &mut held,
+            MOD_CTRL_BIT,
+            false
+        ));
+        assert_eq!(held & MOD_CTRL_BIT, 0);
+        assert!(!crate::input::sync_zoom_ctrl_bit(
+            &mut held,
+            MOD_CTRL_BIT,
+            false
+        ));
     }
 }

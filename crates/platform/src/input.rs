@@ -135,7 +135,43 @@ pub trait InputInjector: Send {
     fn scroll(&mut self, dx_hi_res: i32, dy_hi_res: i32) -> Result<(), PlatformError>;
     fn key_combo(&mut self, keys: &[VirtualKey]) -> Result<(), PlatformError>;
     fn zoom_wheel(&mut self, delta_hi_res: i32) -> Result<(), PlatformError>;
+    fn set_zoom_modifier(&mut self, held: bool) -> Result<(), PlatformError>;
     fn release_all(&mut self);
+}
+
+pub(crate) fn sync_zoom_ctrl_bit(held_modifiers: &mut u8, ctrl_bit: u8, held: bool) -> bool {
+    let currently_held = (*held_modifiers & ctrl_bit) != 0;
+    if held == currently_held {
+        return false;
+    }
+    if held {
+        *held_modifiers |= ctrl_bit;
+    } else {
+        *held_modifiers &= !ctrl_bit;
+    }
+    true
+}
+
+pub(crate) fn apply_zoom_ctrl_transition(
+    held_modifiers: &mut u8,
+    ctrl_bit: u8,
+    held: bool,
+    emit: impl FnOnce(bool) -> Result<(), PlatformError>,
+    settle: impl FnOnce(),
+) -> Result<(), PlatformError> {
+    if !sync_zoom_ctrl_bit(held_modifiers, ctrl_bit, held) {
+        return Ok(());
+    }
+    if let Err(err) = emit(held) {
+        // Restore prior bit symmetrically: failed press does not mark Ctrl held,
+        // while failed release leaves Ctrl marked so `release_all` retries cleanup.
+        let _ = sync_zoom_ctrl_bit(held_modifiers, ctrl_bit, !held);
+        return Err(err);
+    }
+    if held {
+        settle();
+    }
+    Ok(())
 }
 
 #[must_use]
@@ -308,6 +344,7 @@ pub fn dispatch_actions_with_workspace_shortcut(
                 dy_hi_res,
             } => injector.scroll(dx_hi_res, dy_hi_res)?,
             ActionEvent::ZoomWheel { delta_hi_res } => injector.zoom_wheel(delta_hi_res)?,
+            ActionEvent::ZoomModifier(held) => injector.set_zoom_modifier(held)?,
             ActionEvent::KeyCombo { keys, len } => {
                 let n = (len as usize).min(keys.len());
                 injector.key_combo(&keys[..n])?;
@@ -394,6 +431,10 @@ mod tests {
             self.calls.push(format!("zoom({delta_hi_res})"));
             Ok(())
         }
+        fn set_zoom_modifier(&mut self, held: bool) -> Result<(), PlatformError> {
+            self.calls.push(format!("zoom_mod({held})"));
+            Ok(())
+        }
         fn release_all(&mut self) {
             self.calls.push("release_all".to_string());
         }
@@ -423,16 +464,20 @@ mod tests {
         let batch = [
             ActionEvent::MoveRelative { dx: 10, dy: -5 },
             ActionEvent::MouseDown(MouseButton::Left),
+            ActionEvent::ZoomModifier(true),
             ActionEvent::ZoomWheel { delta_hi_res: 45 },
+            ActionEvent::ZoomModifier(false),
             ActionEvent::Shortcut(SystemShortcut::TaskOverview),
             ActionEvent::ReleaseAll,
         ];
         dispatch_actions(&mut spy, &batch).expect("dispatch");
-        assert_eq!(spy.calls.len(), 5);
+        assert_eq!(spy.calls.len(), 7);
         assert_eq!(spy.calls[0], "rel(10,-5)");
         assert_eq!(spy.calls[1], "btn(Left,true)");
-        assert_eq!(spy.calls[2], "zoom(45)");
-        assert_eq!(spy.calls[4], "release_all");
+        assert_eq!(spy.calls[2], "zoom_mod(true)");
+        assert_eq!(spy.calls[3], "zoom(45)");
+        assert_eq!(spy.calls[4], "zoom_mod(false)");
+        assert_eq!(spy.calls[6], "release_all");
     }
 
     #[test]
@@ -606,5 +651,59 @@ mod tests {
             ),
             &[VirtualKey::Meta, VirtualKey::Shift, VirtualKey::Tab]
         );
+    }
+
+    #[test]
+    fn apply_zoom_ctrl_transition_rolls_back_symmetrically_and_settles_on_latch() {
+        let mut held = 0u8;
+        const BIT: u8 = 1 << 1;
+        let mut settles = 0usize;
+
+        // 1) Failed press rolls bit back to 0 and skips settle.
+        let err = apply_zoom_ctrl_transition(
+            &mut held,
+            BIT,
+            true,
+            |_| Err(PlatformError::InputSend("fail down".into())),
+            || settles += 1,
+        );
+        assert!(err.is_err());
+        assert_eq!(held & BIT, 0);
+        assert_eq!(settles, 0);
+
+        // 2) Successful press sets bit and invokes settle once.
+        apply_zoom_ctrl_transition(&mut held, BIT, true, |_| Ok(()), || settles += 1)
+            .expect("latch succeeds");
+        assert_ne!(held & BIT, 0);
+        assert_eq!(settles, 1);
+
+        // 3) Duplicate press is idempotent (no settle, no emit).
+        apply_zoom_ctrl_transition(
+            &mut held,
+            BIT,
+            true,
+            |_| panic!("must not re-emit when already held"),
+            || settles += 1,
+        )
+        .expect("idempotent latch");
+        assert_eq!(settles, 1);
+
+        // 4) Failed release rolls bit back to held so release_all() retries cleanup.
+        let rel_err = apply_zoom_ctrl_transition(
+            &mut held,
+            BIT,
+            false,
+            |_| Err(PlatformError::InputSend("fail up".into())),
+            || settles += 1,
+        );
+        assert!(rel_err.is_err());
+        assert_ne!(held & BIT, 0);
+        assert_eq!(settles, 1);
+
+        // 5) Successful release clears bit without settling.
+        apply_zoom_ctrl_transition(&mut held, BIT, false, |_| Ok(()), || settles += 1)
+            .expect("unlatch succeeds");
+        assert_eq!(held & BIT, 0);
+        assert_eq!(settles, 1);
     }
 }

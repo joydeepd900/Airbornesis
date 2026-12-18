@@ -55,8 +55,7 @@ impl HandRoi {
         let w = img_width.max(1) as f32;
         let h = img_height.max(1) as f32;
         let wrist = Vec2::new(points[0].x * w, points[0].y * h);
-        let middle_mcp = Vec2::new(points[9].x * w, points[9].y * h);
-        let angle_rad = compute_hand_angle(wrist, middle_mcp);
+        let angle_rad = compute_palm_basis_angle(points, img_width, img_height);
 
         let cos_t = angle_rad.cos();
         let sin_t = angle_rad.sin();
@@ -94,6 +93,54 @@ impl HandRoi {
         }
     }
 
+    /// Derives the next-frame tracking ROI while damping single-frame rotation whips
+    /// and lateral center jumps, without widening the `2.0x` crop scale.
+    #[must_use]
+    pub fn from_landmarks_stabilized(
+        points: &[Vec3; 21],
+        img_width: u32,
+        img_height: u32,
+        prev_roi: Option<Self>,
+    ) -> Self {
+        let raw = Self::from_landmarks(points, img_width, img_height);
+        let Some(prev) = prev_roi else {
+            return raw;
+        };
+        if !prev.center_x.is_finite()
+            || !prev.center_y.is_finite()
+            || !prev.size.is_finite()
+            || !prev.angle_rad.is_finite()
+        {
+            return raw;
+        }
+
+        const MAX_ANGLE_STEP_RAD: f32 = 14.0 * PI / 180.0;
+        const UNTILT_ANGLE_STEP_RAD: f32 = 18.0 * PI / 180.0;
+        let angle_delta = wrap_angle_pi(raw.angle_rad - prev.angle_rad);
+        let smooth_untilt =
+            raw.angle_rad.abs() < prev.angle_rad.abs() && angle_delta.abs() <= 24.0 * PI / 180.0;
+        let (gain, max_step) = if smooth_untilt {
+            (0.85, UNTILT_ANGLE_STEP_RAD)
+        } else {
+            (0.65, MAX_ANGLE_STEP_RAD)
+        };
+        let damped_step = (angle_delta * gain).clamp(-max_step, max_step);
+
+        let center_dx = raw.center_x - prev.center_x;
+        let center_dy = raw.center_y - prev.center_y;
+        let shift_frac = center_dx.hypot(center_dy) / prev.size.max(1.0);
+        let fast_t = ((shift_frac - 0.02) / (0.06 - 0.02)).clamp(0.0, 1.0);
+        let smooth_t = fast_t * fast_t * (3.0 - 2.0 * fast_t);
+        let center_gain = 0.72 + (0.95 - 0.72) * smooth_t;
+
+        Self {
+            center_x: prev.center_x + center_dx * center_gain,
+            center_y: prev.center_y + center_dy * center_gain,
+            size: (prev.size * 0.30 + raw.size * 0.70).max(raw.size),
+            angle_rad: wrap_angle_pi(prev.angle_rad + damped_step),
+        }
+    }
+
     /// Maps a crop pixel coordinate `(u, v) in [0, 224]^2` back to source camera pixel `(x, y)`.
     #[must_use]
     pub fn unproject_pixel(&self, u: f32, v: f32) -> Vec2 {
@@ -118,6 +165,34 @@ pub fn compute_hand_angle(wrist: Vec2, middle_mcp: Vec2) -> f32 {
     let dx = middle_mcp.x - wrist.x;
     let dy = middle_mcp.y - wrist.y;
     wrap_angle_pi(FRAC_PI_2 - (-dy).atan2(dx))
+}
+
+/// Computes hand up-axis orientation using symmetric rigid-palm MCP joints `[5, 9, 13]`
+/// relative to wrist (`0`), falling back cleanly to `9` alone on sparse test fixtures.
+#[must_use]
+pub fn compute_palm_basis_angle(points: &[Vec3; 21], img_width: u32, img_height: u32) -> f32 {
+    let w = img_width.max(1) as f32;
+    let h = img_height.max(1) as f32;
+    let wrist = Vec2::new(points[0].x * w, points[0].y * h);
+    let mcp9 = Vec2::new(points[9].x * w, points[9].y * h);
+    let s9 = wrist.distance(mcp9);
+    if s9 <= 1e-3 {
+        return compute_hand_angle(wrist, mcp9);
+    }
+
+    let mcp5 = Vec2::new(points[5].x * w, points[5].y * h);
+    let mcp13 = Vec2::new(points[13].x * w, points[13].y * h);
+    let has_5 = (points[5].x != 0.0 || points[5].y != 0.0)
+        && (0.4 * s9..=1.8 * s9).contains(&wrist.distance(mcp5));
+    let has_13 = (points[13].x != 0.0 || points[13].y != 0.0)
+        && (0.4 * s9..=1.8 * s9).contains(&wrist.distance(mcp13));
+
+    let basis = if has_5 && has_13 {
+        mcp5 * 0.25 + mcp9 * 0.50 + mcp13 * 0.25
+    } else {
+        mcp9
+    };
+    compute_hand_angle(wrist, basis)
 }
 
 #[must_use]
@@ -417,5 +492,135 @@ mod tests {
         let roi = HandRoi::from_landmarks(&pts, 640, 480);
         assert!(roi.size >= 300.0);
         assert!(roi.angle_rad.abs() < 1e-4);
+    }
+
+    #[test]
+    fn rigid_palm_basis_resists_single_finger_mcp_jump() {
+        let mut pts = [Vec3::ZERO; 21];
+        pts[0] = Vec3::new(0.50, 0.70, 0.0);
+        pts[5] = Vec3::new(0.45, 0.50, 0.0);
+        pts[9] = Vec3::new(0.50, 0.50, 0.0);
+        pts[13] = Vec3::new(0.55, 0.50, 0.0);
+        pts[17] = Vec3::new(0.60, 0.53, 0.0);
+
+        let clean_angle = compute_palm_basis_angle(&pts, 640, 480);
+        assert!(clean_angle.abs() < 1e-3);
+
+        // Simulate MediaPipe +1 shift of landmark 9 (MIDDLE_MCP) right onto Ring knuckle.
+        pts[9] = Vec3::new(0.56, 0.50, 0.0);
+        let shifted_angle = compute_palm_basis_angle(&pts, 640, 480);
+        let naive_angle = compute_hand_angle(
+            Vec2::new(pts[0].x * 640.0, pts[0].y * 480.0),
+            Vec2::new(pts[9].x * 640.0, pts[9].y * 480.0),
+        );
+        assert!(
+            shifted_angle.abs() < 0.65 * naive_angle.abs(),
+            "rigid palm basis ({shifted_angle:.3} rad) must damp single-knuckle jump vs naive ({naive_angle:.3} rad)"
+        );
+    }
+
+    #[test]
+    fn stabilized_roi_clamps_single_frame_whip_without_widening_scale() {
+        let mut open = [Vec3::ZERO; 21];
+        open[0] = Vec3::new(0.50, 0.75, 0.0);
+        open[5] = Vec3::new(0.45, 0.55, 0.0);
+        open[9] = Vec3::new(0.50, 0.54, 0.0);
+        open[13] = Vec3::new(0.55, 0.55, 0.0);
+        open[8] = Vec3::new(0.45, 0.35, 0.0);
+        open[20] = Vec3::new(0.60, 0.48, 0.0);
+
+        let prev = HandRoi::from_landmarks_stabilized(&open, 640, 480, None);
+
+        // Sudden huge 40-degree rotation whip in a single corrupted frame.
+        let mut whip = open;
+        whip[5] = Vec3::new(0.58, 0.60, 0.0);
+        whip[9] = Vec3::new(0.63, 0.61, 0.0);
+        whip[13] = Vec3::new(0.66, 0.63, 0.0);
+        let raw = HandRoi::from_landmarks(&whip, 640, 480);
+        let stabilized = HandRoi::from_landmarks_stabilized(&whip, 640, 480, Some(prev));
+
+        let delta = wrap_angle_pi(stabilized.angle_rad - prev.angle_rad).abs();
+        assert!(
+            delta <= 14.1_f32.to_radians(),
+            "single-frame angle whip must clamp <= 14 deg (got {:.1} deg)",
+            delta.to_degrees()
+        );
+        assert!(stabilized.size <= raw.size.max(prev.size) * 1.05);
+    }
+
+    #[test]
+    fn stabilized_roi_recovers_faster_when_untilting_back_to_vertical() {
+        let mut tilted = [Vec3::ZERO; 21];
+        tilted[0] = Vec3::new(0.50, 0.75, 0.0);
+        tilted[5] = Vec3::new(0.50, 0.56, 0.0);
+        tilted[9] = Vec3::new(0.55, 0.57, 0.0);
+        tilted[13] = Vec3::new(0.59, 0.59, 0.0);
+        tilted[8] = Vec3::new(0.53, 0.36, 0.0);
+        tilted[20] = Vec3::new(0.66, 0.51, 0.0);
+
+        let prev = HandRoi::from_landmarks_stabilized(&tilted, 640, 480, None);
+
+        let mut straight = [Vec3::ZERO; 21];
+        straight[0] = Vec3::new(0.50, 0.75, 0.0);
+        straight[5] = Vec3::new(0.45, 0.55, 0.0);
+        straight[9] = Vec3::new(0.50, 0.54, 0.0);
+        straight[13] = Vec3::new(0.55, 0.55, 0.0);
+        straight[8] = Vec3::new(0.45, 0.35, 0.0);
+        straight[20] = Vec3::new(0.60, 0.48, 0.0);
+
+        let raw_straight = HandRoi::from_landmarks(&straight, 640, 480);
+        let recovered = HandRoi::from_landmarks_stabilized(&straight, 640, 480, Some(prev));
+        let remaining_frac = (wrap_angle_pi(raw_straight.angle_rad - recovered.angle_rad).abs())
+            / (wrap_angle_pi(raw_straight.angle_rad - prev.angle_rad)
+                .abs()
+                .max(1e-4));
+        assert!(
+            remaining_frac < 0.25,
+            "smooth return to vertical should recover >= 75% in 1 frame (remaining={remaining_frac:.2})"
+        );
+    }
+
+    #[test]
+    fn stabilized_roi_tracks_fast_lateral_sweep_without_falling_behind() {
+        let make_hand = |dx: f32, scale: f32| -> [Vec3; 21] {
+            let mut pts = [Vec3::new(0.50 + dx, 0.75, 0.0); 21];
+            pts[5] = Vec3::new(0.45 + dx, 0.75 - scale, 0.0);
+            pts[9] = Vec3::new(0.50 + dx, 0.75 - scale * 1.05, 0.0);
+            pts[13] = Vec3::new(0.55 + dx, 0.75 - scale, 0.0);
+            pts[8] = Vec3::new(0.45 + dx, 0.75 - scale * 2.0, 0.0);
+            pts[20] = Vec3::new(0.60 + dx, 0.75 - scale * 1.35, 0.0);
+            pts
+        };
+
+        let open = make_hand(0.0, 0.20);
+        let prev = HandRoi::from_landmarks_stabilized(&open, 640, 480, None);
+
+        // Small jittery 1 px shift must remain damped (~0.72 gain).
+        let tiny_shift = make_hand(1.5 / 640.0, 0.20);
+        let raw_tiny = HandRoi::from_landmarks(&tiny_shift, 640, 480);
+        let stab_tiny = HandRoi::from_landmarks_stabilized(&tiny_shift, 640, 480, Some(prev));
+        let tiny_frac =
+            (stab_tiny.center_x - prev.center_x) / (raw_tiny.center_x - prev.center_x).max(1e-5);
+        assert!(
+            tiny_frac < 0.78,
+            "tiny sub-pixel jitter should keep damped center gain (got {tiny_frac:.2})"
+        );
+
+        // Fast lateral sweep + hand growing closer must track closely in 1 frame without clipping.
+        let fast_sweep = make_hand(0.10, 0.24);
+        let raw_fast = HandRoi::from_landmarks(&fast_sweep, 640, 480);
+        let stab_fast = HandRoi::from_landmarks_stabilized(&fast_sweep, 640, 480, Some(prev));
+        let residual_frac = (raw_fast.center_x - stab_fast.center_x).abs()
+            / (raw_fast.center_x - prev.center_x).abs();
+        assert!(
+            residual_frac <= 0.10,
+            "fast sweep should leave <= 10% residual center lag (got {residual_frac:.2})"
+        );
+        assert!(
+            stab_fast.size >= raw_fast.size - 1e-3,
+            "expanding ROI size should grow immediately (got {}, raw={})",
+            stab_fast.size,
+            raw_fast.size
+        );
     }
 }

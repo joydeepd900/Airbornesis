@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! Native `eframe`/`egui` dashboard, live 21-landmark preview overlay,
-//! 3-step calibration wizard, and system tray controller.
+//! 4-step calibration wizard, and system tray controller.
 
 pub mod app;
 pub mod calibration;

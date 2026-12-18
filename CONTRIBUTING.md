@@ -1,6 +1,6 @@
 # Contributing to Airbornesis
 
-> **Zero-barrier local testing:** `cargo test --workspace` runs the full headless unit & FSM test suite (**136 tests on Linux, 137 on Windows**) with **no webcam, GUI display server, or ONNX model files required**.
+> **Zero-barrier local testing:** `cargo test --workspace` runs the full headless unit & FSM test suite (**177 tests on Linux, 178 on Windows**) with **no webcam, GUI display server, or ONNX model files required**.
 
 Thank you for helping improve Airbornesis! Whether you are fixing a platform edge case, tuning gesture ergonomics, or packaging for another Linux distro or Windows manager, this guide covers the architecture and rules to keep PRs clean and fast to review.
 

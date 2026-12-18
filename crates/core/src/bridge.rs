@@ -5,6 +5,7 @@ use crate::actions::GestureState;
 use crate::config::{AppConfig, ComputeProvider, SwipeHorizontalAction, SwipeVerticalAction};
 use crate::landmarks::HandLandmarks;
 use crate::math::Vec2;
+use crate::personal_click::PersonalClickProfile;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RuntimeStatus {
@@ -110,6 +111,8 @@ pub struct TelemetrySnapshot {
     pub latency_history_ms: Vec<f32>,
     pub action_log: Vec<ActionLogEntry>,
     pub latest_landmarks: Option<HandLandmarks>,
+    pub personal_click_calibrated: bool,
+    pub personal_click_accuracy: Option<f32>,
 }
 
 #[derive(Debug, Clone)]
@@ -117,6 +120,7 @@ pub enum ControlCommand {
     SetPaused(bool),
     TogglePaused,
     ApplyConfig(Box<AppConfig>),
+    ApplyPersonalProfile(Option<Box<PersonalClickProfile>>),
     SetSandboxMode(bool),
     RecalibrateReset,
     RefreshCameras,

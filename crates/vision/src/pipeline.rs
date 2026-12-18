@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use airbornesis_core::{AppConfig, HandLandmarks, Vec2};
+use airbornesis_core::{AppConfig, HandLandmarks, Vec2, Vec3};
 use ort::environment::Environment;
 
 use crate::error::VisionError;
@@ -25,6 +25,7 @@ const CROWD_LOCK_HOLD: Duration = Duration::from_millis(500);
 const CROWD_LOCK_SCALE_RATIO: f32 = 0.55;
 const CROWD_LOCK_MAX_FLOOR_NORM: f32 = 0.11;
 const CROWD_LOCK_EXPIRY: Duration = Duration::from_secs(15);
+const SLOT_SWAP_RECOVERY_COOLDOWN: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TrackingMode {
@@ -55,6 +56,8 @@ pub struct VisionPipeline {
     handpose: HandLandmarkEstimator,
     mode: TrackingMode,
     prev_roi: Option<HandRoi>,
+    prev_unmirrored_lm: Option<[Vec3; 21]>,
+    last_slot_recovery_at: Option<Instant>,
     tracker: PalmAcquisitionTracker,
     low_conf_streak: u32,
     idle_since: Instant,
@@ -74,6 +77,8 @@ impl VisionPipeline {
             handpose,
             mode: TrackingMode::Searching,
             prev_roi: None,
+            prev_unmirrored_lm: None,
+            last_slot_recovery_at: None,
             tracker: PalmAcquisitionTracker::default(),
             low_conf_streak: 0,
             idle_since: Instant::now(),
@@ -186,6 +191,8 @@ impl VisionPipeline {
             handpose,
             mode: TrackingMode::Searching,
             prev_roi: None,
+            prev_unmirrored_lm: None,
+            last_slot_recovery_at: None,
             tracker: PalmAcquisitionTracker::default(),
             low_conf_streak: 0,
             idle_since: Instant::now(),
@@ -207,6 +214,8 @@ impl VisionPipeline {
     pub fn reset_tracking(&mut self) {
         self.mode = TrackingMode::Searching;
         self.prev_roi = None;
+        self.prev_unmirrored_lm = None;
+        self.last_slot_recovery_at = None;
         self.tracker.hard_reset();
         self.low_conf_streak = 0;
         self.idle_since = Instant::now();
@@ -216,6 +225,7 @@ impl VisionPipeline {
     fn soft_reset_to_searching(&mut self, now: Instant) {
         self.mode = TrackingMode::Searching;
         self.prev_roi = None;
+        self.prev_unmirrored_lm = None;
         self.tracker.on_soft_reset(now);
         self.low_conf_streak = 0;
         self.idle_since = now;
@@ -292,7 +302,13 @@ impl VisionPipeline {
                         config.camera.crowd_filter,
                         confirm_now,
                     );
-                    self.prev_roi = Some(HandRoi::from_landmarks(&raw_lm.points, width, height));
+                    self.prev_roi = Some(HandRoi::from_landmarks_stabilized(
+                        &raw_lm.points,
+                        width,
+                        height,
+                        None,
+                    ));
+                    self.prev_unmirrored_lm = Some(raw_lm.points);
                     let output_lm = apply_mirror(raw_lm, config.camera.mirror_horizontal);
                     return Ok(VisionOutput {
                         landmarks: Some(output_lm),
@@ -324,16 +340,16 @@ impl VisionPipeline {
                     self.reset_tracking();
                     return self.process_rgb24(rgb, width, height, config);
                 }
-                let Some(roi) = self.prev_roi else {
+                let Some(mut roi) = self.prev_roi else {
                     self.reset_tracking();
                     return self.process_rgb24(rgb, width, height, config);
                 };
 
                 let lm_start = Instant::now();
-                let raw_lm = self
+                let mut raw_lm = self
                     .handpose
                     .estimate_unmirrored(rgb, width, height, &roi)?;
-                let landmark_ms = lm_start.elapsed().as_secs_f32() * 1000.0;
+                let mut landmark_ms = lm_start.elapsed().as_secs_f32() * 1000.0;
 
                 if raw_lm.confidence < HAND_CONFIDENCE_THRESHOLD {
                     self.low_conf_streak = self.low_conf_streak.saturating_add(1);
@@ -354,6 +370,38 @@ impl VisionPipeline {
                 }
 
                 let confirm_now = Instant::now();
+                let mut palm_ms = 0.0_f32;
+                if let Some(prev_pts) = self.prev_unmirrored_lm
+                    && detect_finger_slot_swap(&prev_pts, &raw_lm.points)
+                    && self.last_slot_recovery_at.is_none_or(|at| {
+                        confirm_now.saturating_duration_since(at) >= SLOT_SWAP_RECOVERY_COOLDOWN
+                    })
+                {
+                    self.last_slot_recovery_at = Some(confirm_now);
+                    let palm_opts = self.tracker.select_options(
+                        width,
+                        height,
+                        config.camera.crowd_filter,
+                        confirm_now,
+                    );
+                    let palm_start = Instant::now();
+                    let reanchor_det = self.palm.detect_filtered(rgb, width, height, palm_opts)?;
+                    palm_ms = palm_start.elapsed().as_secs_f32() * 1000.0;
+                    if let Some(det) = reanchor_det {
+                        let fresh_roi = HandRoi::from_palm_detection(&det);
+                        let retry_start = Instant::now();
+                        let recovered = self
+                            .handpose
+                            .estimate_unmirrored(rgb, width, height, &fresh_roi)?;
+                        landmark_ms += retry_start.elapsed().as_secs_f32() * 1000.0;
+                        if recovered.confidence >= HAND_CONFIDENCE_THRESHOLD {
+                            raw_lm = recovered;
+                            roi = fresh_roi;
+                            self.prev_roi = None;
+                        }
+                    }
+                }
+
                 self.low_conf_streak = 0;
                 self.idle_since = confirm_now;
                 self.tracker.on_tracking_confirmed(
@@ -363,7 +411,13 @@ impl VisionPipeline {
                     config.camera.crowd_filter,
                     confirm_now,
                 );
-                self.prev_roi = Some(HandRoi::from_landmarks(&raw_lm.points, width, height));
+                self.prev_roi = Some(HandRoi::from_landmarks_stabilized(
+                    &raw_lm.points,
+                    width,
+                    height,
+                    self.prev_roi,
+                ));
+                self.prev_unmirrored_lm = Some(raw_lm.points);
                 let output_lm = apply_mirror(raw_lm, config.camera.mirror_horizontal);
 
                 Ok(VisionOutput {
@@ -371,7 +425,7 @@ impl VisionPipeline {
                     roi: Some(roi),
                     timings: VisionTimings {
                         mode: TrackingMode::Tracking,
-                        palm_ms: 0.0,
+                        palm_ms,
                         landmark_ms,
                         total_ms: total_start.elapsed().as_secs_f32() * 1000.0,
                         throttled_idle: false,
@@ -540,10 +594,59 @@ fn unmirrored_palm_center(raw_lm: &HandLandmarks, width: u32, height: u32) -> Ve
     Vec2::new(anchor_norm.x * width as f32, anchor_norm.y * height as f32)
 }
 
+/// Detects a sudden wrist-relative `+1` / `-1` multi-finger slot swap
+/// (e.g. Index snapping onto Middle AND Middle onto Ring under tilt/pinch occlusion)
+/// without triggering on whole-hand translations or single-finger curls.
+fn detect_finger_slot_swap(prev: &[Vec3; 21], curr: &[Vec3; 21]) -> bool {
+    let scale = prev[9].xy().distance(prev[0].xy());
+    if !scale.is_finite() || scale < 0.02 {
+        return false;
+    }
+    let inv_s = 1.0 / scale;
+    let rel = |pts: &[Vec3; 21], idx: usize| (pts[idx].xy() - pts[0].xy()) * inv_s;
+
+    let p8 = rel(prev, 8);
+    let p12 = rel(prev, 12);
+    let p16 = rel(prev, 16);
+    let c8 = rel(curr, 8);
+    let c12 = rel(curr, 12);
+    let c16 = rel(curr, 16);
+
+    let d_c8_p8 = c8.distance(p8);
+    let d_c8_p12 = c8.distance(p12);
+    let d_c12_p12 = c12.distance(p12);
+    let d_c12_p16 = c12.distance(p16);
+
+    let plus_one_swap = d_c8_p8 > 0.30
+        && d_c8_p12 < 0.34
+        && d_c8_p12 < 0.65 * d_c8_p8
+        && d_c12_p12 > 0.22
+        && d_c12_p16 < 0.38
+        && d_c12_p16 < 0.75 * d_c12_p12;
+
+    let d_c12_p8 = c12.distance(p8);
+    let d_c16_p16 = c16.distance(p16);
+    let d_c16_p12 = c16.distance(p12);
+
+    let minus_one_swap = d_c12_p12 > 0.30
+        && d_c12_p8 < 0.34
+        && d_c12_p8 < 0.65 * d_c12_p12
+        && d_c16_p16 > 0.22
+        && d_c16_p12 < 0.38
+        && d_c16_p12 < 0.75 * d_c16_p16;
+
+    plus_one_swap || minus_one_swap
+}
+
 fn apply_mirror(mut lm: HandLandmarks, mirror_horizontal: bool) -> HandLandmarks {
     if mirror_horizontal {
         for p in &mut lm.points {
             p.x = 1.0 - p.x;
+        }
+        if let Some(world) = &mut lm.world_points {
+            for wp in world.iter_mut() {
+                wp.x = -wp.x;
+            }
         }
         lm.is_right_hand = !lm.is_right_hand;
     }
@@ -705,5 +808,39 @@ mod tests {
         // Lock expires after 15s without an accepted hand.
         let expired = tracker.select_options(640, 480, true, t2 + Duration::from_secs(16));
         assert!((expired.min_box_px - 0.055 * 480.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn slot_swap_detector_triggers_only_on_multi_finger_lateral_shift() {
+        use airbornesis_core::Vec3;
+
+        let make_open = |dx: f32| -> [Vec3; 21] {
+            let mut pts = [Vec3::ZERO; 21];
+            pts[0] = Vec3::new(0.50 + dx, 0.70, 0.0);
+            pts[9] = Vec3::new(0.50 + dx, 0.50, 0.0); // scale = 0.20
+            pts[8] = Vec3::new(0.42 + dx, 0.32, 0.0);
+            pts[12] = Vec3::new(0.50 + dx, 0.28, 0.0);
+            pts[16] = Vec3::new(0.58 + dx, 0.32, 0.0);
+            pts[20] = Vec3::new(0.65 + dx, 0.38, 0.0);
+            pts
+        };
+
+        let prev = make_open(0.0);
+
+        // Normal fast whole-hand translation across frame must NOT trigger slot swap.
+        let translated = make_open(0.18);
+        assert!(!detect_finger_slot_swap(&prev, &translated));
+
+        // Normal single-finger index curl must NOT trigger slot swap.
+        let mut curled_idx = prev;
+        curled_idx[8] = Vec3::new(0.42, 0.48, 0.0);
+        assert!(!detect_finger_slot_swap(&prev, &curled_idx));
+
+        // +1 finger-slot swap: Index lands on Middle, Middle lands on Ring.
+        let mut swapped = prev;
+        swapped[8] = prev[12];
+        swapped[12] = prev[16];
+        swapped[16] = prev[20];
+        assert!(detect_finger_slot_swap(&prev, &swapped));
     }
 }

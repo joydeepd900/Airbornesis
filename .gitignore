@@ -45,6 +45,7 @@ test_report*
 *.log
 .env
 config.toml
+personal_click.toml
 test_config.toml
 __pycache__/
 .pytest_cache/

@@ -18,6 +18,29 @@ pub fn decode_hand_landmarks(
     img_height: u32,
     mirror_horizontal: bool,
 ) -> Result<HandLandmarks, VisionError> {
+    decode_hand_landmarks_with_world(
+        landmarks_screen,
+        None,
+        confidence,
+        handedness,
+        roi,
+        img_width,
+        img_height,
+        mirror_horizontal,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn decode_hand_landmarks_with_world(
+    landmarks_screen: &[f32],
+    landmarks_world: Option<&[f32]>,
+    confidence: f32,
+    handedness: f32,
+    roi: &HandRoi,
+    img_width: u32,
+    img_height: u32,
+    mirror_horizontal: bool,
+) -> Result<HandLandmarks, VisionError> {
     if landmarks_screen.len() < 63 {
         return Err(VisionError::ShapeMismatch {
             expected: "at least 63 floats ([1, 63])".to_string(),
@@ -51,6 +74,28 @@ pub fn decode_hand_landmarks(
         *point = Vec3::new(nx, ny, nz);
     }
 
+    let world_points = if let Some(raw_world) = landmarks_world {
+        if raw_world.len() < 63 {
+            return Err(VisionError::ShapeMismatch {
+                expected: "at least 63 world floats ([1, 63])".to_string(),
+                actual: format!("{} floats", raw_world.len()),
+            });
+        }
+        let mut wp = [Vec3::ZERO; 21];
+        for (i, point) in wp.iter_mut().enumerate() {
+            let mut wx = raw_world[i * 3];
+            let wy = raw_world[i * 3 + 1];
+            let wz = raw_world[i * 3 + 2];
+            if mirror_horizontal {
+                wx = -wx;
+            }
+            *point = Vec3::new(wx, wy, wz);
+        }
+        Some(wp)
+    } else {
+        None
+    };
+
     let is_right_hand = if mirror_horizontal {
         handedness < 0.5
     } else {
@@ -59,9 +104,30 @@ pub fn decode_hand_landmarks(
 
     Ok(HandLandmarks {
         points,
+        world_points,
         confidence,
         is_right_hand,
     })
+}
+
+fn select_screen_and_world_slices<'a>(
+    first: &'a [f32],
+    second: Option<&'a [f32]>,
+) -> (&'a [f32], Option<&'a [f32]>) {
+    let max_abs_first = first.iter().fold(0.0_f32, |m, &v| m.max(v.abs()));
+    let Some(second) = second else {
+        return (first, None);
+    };
+    let max_abs_second = second.iter().fold(0.0_f32, |m, &v| m.max(v.abs()));
+    if max_abs_first < 2.0 && max_abs_second > 5.0 {
+        (second, Some(first))
+    } else if max_abs_second < 2.0 && max_abs_first > 5.0 {
+        (first, Some(second))
+    } else if max_abs_first < 2.0 {
+        (first, None)
+    } else {
+        (first, (max_abs_second < 2.0).then_some(second))
+    }
 }
 
 pub struct HandLandmarkEstimator {
@@ -128,25 +194,13 @@ impl HandLandmarkEstimator {
             details: "missing 63-element landmark output".to_string(),
         })?;
         let (_, first_lm) = outputs[primary_idx].try_extract_tensor::<f32>()?;
-
-        // Defensive check: if graph exported world coords before screen coords (world coords are ~[-0.2, 0.2]
-        // meters whereas screen coords are in [0, 224] pixels), pick the 224-scale tensor.
-        let screen_lm = if let Some(alt_idx) = self.screen_indices[1] {
-            let max_abs_first = first_lm.iter().fold(0.0_f32, |m, &v| m.max(v.abs()));
-            if max_abs_first < 2.0 {
-                let (_, second_lm) = outputs[alt_idx].try_extract_tensor::<f32>()?;
-                let max_abs_second = second_lm.iter().fold(0.0_f32, |m, &v| m.max(v.abs()));
-                if max_abs_second > 5.0 {
-                    second_lm
-                } else {
-                    first_lm
-                }
-            } else {
-                first_lm
-            }
+        let second_lm = if let Some(alt_idx) = self.screen_indices[1] {
+            let (_, alt) = outputs[alt_idx].try_extract_tensor::<f32>()?;
+            Some(alt)
         } else {
-            first_lm
+            None
         };
+        let (screen_lm, world_lm) = select_screen_and_world_slices(first_lm, second_lm);
 
         let (_, conf_data) = outputs[self.conf_idx].try_extract_tensor::<f32>()?;
         let (_, hand_data) = outputs[self.handedness_idx].try_extract_tensor::<f32>()?;
@@ -154,7 +208,9 @@ impl HandLandmarkEstimator {
         let confidence = conf_data.first().copied().unwrap_or(0.0);
         let handedness = hand_data.first().copied().unwrap_or(0.5);
 
-        decode_hand_landmarks(screen_lm, confidence, handedness, roi, width, height, false)
+        decode_hand_landmarks_with_world(
+            screen_lm, world_lm, confidence, handedness, roi, width, height, false,
+        )
     }
 }
 
@@ -258,5 +314,46 @@ mod tests {
         assert!((mirrored.points[0].x - 0.75).abs() < 1e-5);
         assert!((mirrored.points[0].y - 0.50).abs() < 1e-5);
         assert!(!mirrored.is_right_hand);
+    }
+
+    #[test]
+    fn decode_preserves_optional_world_landmarks_and_selects_screen_and_world() {
+        let mut screen = vec![0.0f32; 63];
+        screen[0] = 112.0;
+        screen[1] = 112.0;
+        screen[4 * 3] = 90.0;
+        screen[4 * 3 + 1] = 100.0;
+
+        let mut world = vec![0.0f32; 63];
+        world[4 * 3] = 0.025;
+        world[4 * 3 + 1] = -0.04;
+        world[4 * 3 + 2] = -0.015;
+
+        let roi = HandRoi {
+            center_x: 320.0,
+            center_y: 240.0,
+            size: 200.0,
+            angle_rad: 0.0,
+        };
+
+        let mirrored = decode_hand_landmarks_with_world(
+            &screen,
+            Some(&world),
+            0.94,
+            0.85,
+            &roi,
+            640,
+            480,
+            true,
+        )
+        .expect("decode with world");
+        let wp = mirrored.world_points.expect("world_points decoded");
+        assert!((wp[4].x + 0.025).abs() < 1e-6);
+        assert!((wp[4].y + 0.04).abs() < 1e-6);
+        assert!((wp[4].z + 0.015).abs() < 1e-6);
+
+        let (picked_s, picked_w) = select_screen_and_world_slices(&world, Some(&screen));
+        assert!(picked_s[0] > 50.0);
+        assert!(picked_w.is_some());
     }
 }

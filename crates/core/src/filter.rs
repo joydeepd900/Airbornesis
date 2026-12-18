@@ -1,6 +1,7 @@
 use std::f32::consts::PI;
 
 use crate::config::PointerConfig;
+use crate::landmarks::HandLandmarks;
 use crate::math::{Vec2, clamp_finite, smoothstep};
 
 /// Trait for pointer stabilization filters so alternative filters can be swapped cleanly.
@@ -102,13 +103,15 @@ impl OneEuroFilter2D {
         let x = 2.0 * PI * fc * dt;
         x / (1.0 + x)
     }
-}
 
-impl PointerFilter for OneEuroFilter2D {
-    fn update(&mut self, sample: Vec2, dt: f32, confidence: f32) -> Vec2 {
-        // `confidence` is retained in the trait signature for future adaptive filters (e.g. Kalman).
-        let _ = confidence;
-
+    fn update_with_dwell(
+        &mut self,
+        sample: Vec2,
+        dt: f32,
+        dwell_floor_ratio: f32,
+        dwell_v0: f32,
+        dwell_v1: f32,
+    ) -> Vec2 {
         if !sample.is_finite() {
             return if self.initialized {
                 self.prev_output
@@ -135,7 +138,13 @@ impl PointerFilter for OneEuroFilter2D {
         let filtered_vel = raw_vel * alpha_d + self.prev_vel * (1.0 - alpha_d);
 
         let speed = filtered_vel.length();
-        let cutoff = self.params.min_cutoff + self.params.beta * speed;
+        let floor_scale = if dwell_floor_ratio < 0.999 {
+            let motion_gate = smoothstep(dwell_v0, dwell_v1, speed);
+            dwell_floor_ratio + (1.0 - dwell_floor_ratio) * motion_gate
+        } else {
+            1.0
+        };
+        let cutoff = self.params.min_cutoff * floor_scale + self.params.beta * speed;
         let alpha_x = Self::smoothing_alpha(dt, cutoff);
         let filtered_pos = sample * alpha_x + self.prev_filtered * (1.0 - alpha_x);
 
@@ -153,6 +162,14 @@ impl PointerFilter for OneEuroFilter2D {
         self.prev_output = out;
         out
     }
+}
+
+impl PointerFilter for OneEuroFilter2D {
+    fn update(&mut self, sample: Vec2, dt: f32, confidence: f32) -> Vec2 {
+        // `confidence` is retained in the trait signature for future adaptive filters (e.g. Kalman).
+        let _ = confidence;
+        self.update_with_dwell(sample, dt, 1.0, 0.0, 1.0)
+    }
 
     fn reset(&mut self) {
         self.initialized = false;
@@ -160,6 +177,58 @@ impl PointerFilter for OneEuroFilter2D {
         self.prev_filtered = Vec2::ZERO;
         self.prev_vel = Vec2::ZERO;
         self.prev_output = Vec2::ZERO;
+    }
+}
+
+/// Dual-regime adaptive `PointerFilter` that calms stationary hover tremor
+/// below ~`0.065 s^-1` while restoring full `OneEuroFilter2D` responsiveness on sweeps.
+#[derive(Debug, Clone)]
+pub struct DwellPointerFilter {
+    inner: OneEuroFilter2D,
+}
+
+impl DwellPointerFilter {
+    const DWELL_FLOOR_RATIO: f32 = 0.50;
+    const DWELL_V0: f32 = 0.012;
+    const DWELL_V1: f32 = 0.045;
+
+    #[must_use]
+    pub fn new(params: OneEuroParams) -> Self {
+        Self {
+            inner: OneEuroFilter2D::new(params),
+        }
+    }
+
+    pub fn set_params(&mut self, params: OneEuroParams) {
+        self.inner.set_params(params);
+    }
+
+    #[must_use]
+    pub const fn params(&self) -> &OneEuroParams {
+        self.inner.params()
+    }
+}
+
+impl Default for DwellPointerFilter {
+    fn default() -> Self {
+        Self::new(OneEuroParams::default())
+    }
+}
+
+impl PointerFilter for DwellPointerFilter {
+    fn update(&mut self, sample: Vec2, dt: f32, confidence: f32) -> Vec2 {
+        let _ = confidence;
+        self.inner.update_with_dwell(
+            sample,
+            dt,
+            Self::DWELL_FLOOR_RATIO,
+            Self::DWELL_V0,
+            Self::DWELL_V1,
+        )
+    }
+
+    fn reset(&mut self) {
+        self.inner.reset();
     }
 }
 
@@ -226,6 +295,85 @@ impl ScalarOneEuroFilter {
         self.prev_raw = 0.0;
         self.prev_filtered = 0.0;
         self.prev_vel = 0.0;
+    }
+}
+
+/// Zero-allocation per-landmark temporal One Euro filter smoothing `[Vec3; 21]`
+/// screen landmarks and optional metric 3D `world_points` without touching `palm_anchor`
+/// latency inside `PointerFilter`.
+#[derive(Debug, Clone)]
+pub struct LandmarkOneEuroFilter {
+    filters: [ScalarOneEuroFilter; 63],
+    world_filters: [ScalarOneEuroFilter; 63],
+    world_active: bool,
+}
+
+impl Default for LandmarkOneEuroFilter {
+    fn default() -> Self {
+        Self::new(6.0, 2.2, 2.0)
+    }
+}
+
+impl LandmarkOneEuroFilter {
+    #[must_use]
+    pub fn new(min_cutoff: f32, beta: f32, d_cutoff: f32) -> Self {
+        let base = ScalarOneEuroFilter::new(min_cutoff, beta, d_cutoff);
+        Self {
+            filters: [base; 63],
+            world_filters: [base; 63],
+            world_active: false,
+        }
+    }
+
+    pub fn update(&mut self, lm: &HandLandmarks, dt: f32) -> HandLandmarks {
+        let mut points = lm.points;
+        for (i, pt) in points.iter_mut().enumerate() {
+            let base = i * 3;
+            pt.x = self.filters[base].update(pt.x, dt);
+            pt.y = self.filters[base + 1].update(pt.y, dt);
+            pt.z = self.filters[base + 2].update(pt.z, dt);
+        }
+
+        let world_points = match lm.world_points {
+            Some(mut wp) => {
+                self.world_active = true;
+                for (i, pt) in wp.iter_mut().enumerate() {
+                    let base = i * 3;
+                    pt.x = self.world_filters[base].update(pt.x, dt);
+                    pt.y = self.world_filters[base + 1].update(pt.y, dt);
+                    pt.z = self.world_filters[base + 2].update(pt.z, dt);
+                }
+                Some(wp)
+            }
+            None => {
+                if self.world_active {
+                    for f in &mut self.world_filters {
+                        f.reset();
+                    }
+                    self.world_active = false;
+                }
+                None
+            }
+        };
+
+        HandLandmarks {
+            points,
+            world_points,
+            confidence: lm.confidence,
+            is_right_hand: lm.is_right_hand,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        for f in &mut self.filters {
+            f.reset();
+        }
+        if self.world_active {
+            for f in &mut self.world_filters {
+                f.reset();
+            }
+            self.world_active = false;
+        }
     }
 }
 
@@ -351,5 +499,138 @@ mod tests {
             "expected scalar filter to dampen +-0.02 alternation, max_dev={max_dev}"
         );
         assert!(f.update(f32::NAN, 1.0 / 60.0).is_finite());
+    }
+
+    #[test]
+    fn landmark_one_euro_dampens_tip_jitter_while_preserving_palm_dimensions() {
+        use crate::landmarks::{HandLandmarks, INDEX_TIP, MIDDLE_MCP, WRIST};
+        use crate::math::Vec3;
+
+        let mut filter = LandmarkOneEuroFilter::new(5.0, 0.08, 1.5);
+        let mut max_dev = 0.0_f32;
+        for i in 0..30 {
+            let mut lm = HandLandmarks {
+                confidence: 0.95,
+                ..Default::default()
+            };
+            lm.points[WRIST] = Vec3::new(0.50, 0.70, 0.0);
+            lm.points[MIDDLE_MCP] = Vec3::new(0.50, 0.50, 0.0);
+            let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+            lm.points[INDEX_TIP] = Vec3::new(0.45 + 0.015 * sign, 0.30, 0.0);
+
+            let out = filter.update(&lm, 1.0 / 60.0);
+            if i > 10 {
+                max_dev = max_dev.max((out.points[INDEX_TIP].x - 0.45).abs());
+            }
+            assert!((out.points[WRIST].x - 0.50).abs() < 1e-5);
+        }
+        assert!(
+            max_dev < 0.006,
+            "expected landmark smoother to attenuate +-0.015 tip chatter (got max_dev={max_dev})"
+        );
+        filter.reset();
+    }
+
+    #[test]
+    fn dwell_filter_calms_slow_hover_without_lagging_fast_sweeps() {
+        let params = OneEuroParams::from_pointer_config(&PointerConfig::default());
+        let mut vanilla = OneEuroFilter2D::new(params);
+        let mut dwell = DwellPointerFilter::new(params);
+        let dt = 1.0 / 60.0;
+
+        // Stationary hover with realistic low-frequency wrist/camera tremor (~4 Hz, 0.0014 amp).
+        let center = Vec2::new(0.50, 0.50);
+        let mut vanilla_energy = 0.0_f32;
+        let mut dwell_energy = 0.0_f32;
+        for i in 0..180 {
+            let t = i as f32 * dt;
+            let noise = Vec2::new(
+                0.0014 * (2.0 * std::f32::consts::PI * 4.0 * t).sin(),
+                0.0014 * (2.0 * std::f32::consts::PI * 4.7 * t).sin(),
+            );
+            let sample = center + noise;
+            let v_out = vanilla.update(sample, dt, 1.0);
+            let d_out = dwell.update(sample, dt, 1.0);
+            if i >= 60 {
+                vanilla_energy += (v_out - center).length_sq();
+                dwell_energy += (d_out - center).length_sq();
+            }
+        }
+        assert!(
+            dwell_energy < vanilla_energy * 0.40,
+            "dwell filter must materially attenuate hover tremor (dwell={dwell_energy:.6}, vanilla={vanilla_energy:.6})"
+        );
+
+        // Fast sweep (~0.9 s^-1): DwellPointerFilter must catch up closely to vanilla OneEuro.
+        vanilla.reset();
+        dwell.reset();
+        let mut last_v = Vec2::ZERO;
+        let mut last_d = Vec2::ZERO;
+        for i in 0..25 {
+            let p = Vec2::new(0.20 + i as f32 * 0.9 * dt, 0.50);
+            last_v = vanilla.update(p, dt, 1.0);
+            last_d = dwell.update(p, dt, 1.0);
+        }
+        assert!(
+            (last_v - last_d).length() < 0.002,
+            "fast sweep response should match vanilla OneEuro (diff={:.5})",
+            (last_v - last_d).length()
+        );
+    }
+
+    #[test]
+    fn dwell_filter_does_not_suppress_deliberate_slow_aiming() {
+        let params = OneEuroParams::from_pointer_config(&PointerConfig::default());
+        let mut vanilla = OneEuroFilter2D::new(params);
+        let mut dwell = DwellPointerFilter::new(params);
+        let dt = 1.0 / 60.0;
+
+        // Deliberate slow aiming sweep (0.06 s^-1) must NOT stay trapped in dwell attenuation.
+        let mut last_v = Vec2::ZERO;
+        let mut last_d = Vec2::ZERO;
+        for i in 0..30 {
+            let p = Vec2::new(0.30 + i as f32 * 0.06 * dt, 0.50);
+            last_v = vanilla.update(p, dt, 1.0);
+            last_d = dwell.update(p, dt, 1.0);
+        }
+        assert!(
+            (last_v - last_d).length() < 0.001,
+            "0.06 s^-1 deliberate aiming should match vanilla OneEuro closely (diff={:.5})",
+            (last_v - last_d).length()
+        );
+    }
+
+    #[test]
+    fn landmark_one_euro_responds_rapidly_to_fast_pinch_snap() {
+        use crate::landmarks::{HandLandmarks, INDEX_TIP, MIDDLE_MCP, THUMB_TIP, WRIST};
+        use crate::math::Vec3;
+
+        let mut filter = LandmarkOneEuroFilter::default();
+        let dt = 1.0 / 60.0;
+        let build = |tip_x: f32| -> HandLandmarks {
+            let mut lm = HandLandmarks {
+                confidence: 0.98,
+                ..Default::default()
+            };
+            lm.points[WRIST] = Vec3::new(0.50, 0.70, 0.0);
+            lm.points[MIDDLE_MCP] = Vec3::new(0.50, 0.50, 0.0);
+            lm.points[THUMB_TIP] = Vec3::new(0.42, 0.45, 0.0);
+            lm.points[INDEX_TIP] = Vec3::new(tip_x, 0.45, 0.0);
+            lm
+        };
+
+        for _ in 0..10 {
+            let _ = filter.update(&build(0.52), dt);
+        }
+        // Quick monotonic closure toward thumb over 3 frames (50 ms).
+        let mut out = HandLandmarks::default();
+        for x in [0.49, 0.46, 0.435] {
+            out = filter.update(&build(x), dt);
+        }
+        let ratio = out.pinch_ratios().index;
+        assert!(
+            ratio < 0.25,
+            "fast pinch closure should reach pinch threshold within 3 frames (got ratio={ratio:.3})"
+        );
     }
 }

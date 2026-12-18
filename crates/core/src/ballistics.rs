@@ -18,11 +18,11 @@ impl Default for TouchpadBallisticsParams {
         Self {
             sensitivity: 1.0,
             acceleration: 1.0,
-            deadzone: 0.0012,
-            g_min: 0.65,
+            deadzone: 0.0006,
+            g_min: 0.72,
             g_max: 2.80,
             k_slope: 6.0,
-            v_mid: 0.45,
+            v_mid: 0.38,
             d_ref: 1920.0,
         }
     }
@@ -47,6 +47,7 @@ pub struct TouchpadBallistics {
     params: TouchpadBallisticsParams,
     prev_pos: Option<Vec2>,
     remainder: Vec2,
+    deadzone_elapsed_s: f32,
 }
 
 impl Default for TouchpadBallistics {
@@ -62,6 +63,7 @@ impl TouchpadBallistics {
             params,
             prev_pos: None,
             remainder: Vec2::ZERO,
+            deadzone_elapsed_s: 0.0,
         }
     }
 
@@ -82,6 +84,7 @@ impl TouchpadBallistics {
     pub fn reset(&mut self) {
         self.prev_pos = None;
         self.remainder = Vec2::ZERO;
+        self.deadzone_elapsed_s = 0.0;
     }
 
     pub fn accumulate_pixels(&mut self, delta_px: Vec2) -> (i32, i32) {
@@ -102,20 +105,24 @@ impl TouchpadBallistics {
         }
         let Some(prev) = self.prev_pos else {
             self.prev_pos = Some(pos);
+            self.deadzone_elapsed_s = 0.0;
             return (0, 0);
         };
-        self.prev_pos = Some(pos);
 
         let dt = clamp_finite(dt, 1e-3, 0.25, 1.0 / 60.0);
         let dp = pos - prev;
         let d = dp.length();
 
         if d <= self.params.deadzone || d <= 1e-9 {
+            self.deadzone_elapsed_s = (self.deadzone_elapsed_s + dt).min(0.25);
             return (0, 0);
         }
 
         let dp_prime = dp * ((d - self.params.deadzone) / d);
-        let velocity = d / dt;
+        self.prev_pos = Some(prev + dp_prime);
+        let effective_dt = clamp_finite(self.deadzone_elapsed_s + dt, 1e-3, 0.25, dt);
+        self.deadzone_elapsed_s = 0.0;
+        let velocity = dp_prime.length() / effective_dt;
         let exponent = (-self.params.k_slope * (velocity - self.params.v_mid)).clamp(-60.0, 60.0);
         let sigmoid = 1.0 / (1.0 + exponent.exp());
         let g_curve = self.params.g_min + (self.params.g_max - self.params.g_min) * sigmoid;
@@ -208,12 +215,41 @@ mod tests {
     fn deadzone_zeros_micro_jitter_and_passes_larger_moves() {
         let mut b = TouchpadBallistics::default();
         assert_eq!(b.update(Vec2::new(0.5, 0.5), 0.016), (0, 0));
-        // Displacement of 0.0008 < default deadzone 0.0012 -> zeroed
-        assert_eq!(b.update(Vec2::new(0.5008, 0.5), 0.016), (0, 0));
+        // Oscillating +/-0.0004 tremor < default deadzone 0.0006 -> zeroed forever
+        for i in 0..10 {
+            let off = if i % 2 == 0 { 0.0004 } else { -0.0004 };
+            assert_eq!(b.update(Vec2::new(0.5 + off, 0.5), 0.016), (0, 0));
+        }
         // Displacement of 0.01 > deadzone -> emits positive dx
         let (dx, dy) = b.update(Vec2::new(0.5108, 0.5), 0.016);
         assert!(dx > 0);
         assert_eq!(dy, 0);
+    }
+
+    #[test]
+    fn follower_deadzone_accumulates_slow_steady_motion_without_velocity_spike() {
+        let mut b = TouchpadBallistics::default();
+        let dt = 1.0 / 60.0;
+        b.update(Vec2::new(0.20, 0.50), dt);
+
+        // Steady slow glide of 0.0003/frame (< 0.0006 deadzone per frame) over 20 frames (0.006 total).
+        let mut steps = Vec::new();
+        for i in 1..=20 {
+            let (dx, dy) = b.update(Vec2::new(0.20 + i as f32 * 0.0003, 0.50), dt);
+            assert_eq!(dy, 0);
+            steps.push(dx);
+        }
+        let total_dx: i32 = steps.iter().sum();
+        assert!(
+            total_dx >= 6,
+            "slow steady motion below per-frame deadzone must accumulate pixels, got steps={steps:?}"
+        );
+        // No artificial multi-frame exit velocity spike (step should stay near 0..2 px).
+        let max_step = steps.iter().copied().max().unwrap_or(0);
+        assert!(
+            max_step <= 2,
+            "deadzone exit must use accumulated elapsed dt without velocity spike (steps={steps:?})"
+        );
     }
 
     #[test]

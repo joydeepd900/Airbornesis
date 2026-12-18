@@ -69,6 +69,7 @@ pub enum ActionEvent {
     MouseDown(MouseButton),
     MouseUp(MouseButton),
     Scroll { dx_hi_res: i32, dy_hi_res: i32 },
+    ZoomModifier(bool),
     ZoomWheel { delta_hi_res: i32 },
     KeyCombo { keys: [VirtualKey; 4], len: u8 },
     Shortcut(SystemShortcut),

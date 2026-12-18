@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use airbornesis_core::{
     ActionEvent, ActionLogEntry, AppConfig, CameraDescriptor, ControlCommand, CorePipeline,
-    GestureState, LatencySample, PreviewFrame, RuntimeBridge, RuntimeStatus, TelemetrySnapshot,
-    TouchpadSwipeSyncStatus, UinputStatus,
+    GestureState, LatencySample, PersonalClickProfile, PreviewFrame, RuntimeBridge, RuntimeStatus,
+    TelemetrySnapshot, TouchpadSwipeSyncStatus, UinputStatus,
 };
 use airbornesis_platform::{
     CameraFactory, CameraSource, GlobalHotkeyGuard, InputInjector, LatestFrameMailbox,
@@ -184,6 +184,14 @@ impl ControllerRuntime {
         };
 
         let uinput_status = map_uinput_status(check_uinput_health());
+        let profile_path = AppConfig::personal_click_profile_path(&config_path);
+        let initial_personal_profile = match PersonalClickProfile::load_optional(&profile_path) {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("Warning: failed to load personal click profile ({err}); ignoring.");
+                None
+            }
+        };
         let initial_touchpad_sync = (deps.touchpad_sync_reader)();
         let initial_telemetry = TelemetrySnapshot {
             status: if initial_config.general.start_paused {
@@ -200,6 +208,8 @@ impl ControllerRuntime {
             uinput_status,
             touchpad_sync: initial_touchpad_sync.clone(),
             paused: initial_config.general.start_paused,
+            personal_click_calibrated: initial_personal_profile.is_some(),
+            personal_click_accuracy: initial_personal_profile.as_ref().map(|p| p.train_accuracy),
             ..TelemetrySnapshot::default()
         };
 
@@ -279,9 +289,9 @@ impl ControllerRuntime {
                 .name("airbornesis-worker".to_string())
                 .spawn(move || {
                     run_worker_loop(WorkerArgs {
-                        config_path,
                         initial_config,
                         initial_touchpad_sync,
+                        initial_personal_profile,
                         vision_loader,
                         touchpad_sync_reader,
                         skip_camera_enumeration: skip_enum,
@@ -364,9 +374,9 @@ impl Drop for ControllerRuntime {
 }
 
 struct WorkerArgs {
-    config_path: PathBuf,
     initial_config: AppConfig,
     initial_touchpad_sync: TouchpadSwipeSyncStatus,
+    initial_personal_profile: Option<PersonalClickProfile>,
     vision_loader: VisionLoader,
     touchpad_sync_reader: TouchpadSyncReader,
     skip_camera_enumeration: bool,
@@ -760,13 +770,27 @@ impl WorkerState {
         cv.notify_all();
         self.prev_frame_at = None;
     }
+
+    fn set_sandbox_mode(&mut self, enabled: bool) {
+        self.bridge.set_sandbox_flag(enabled);
+        let _ = self.core.on_pause();
+        if enabled {
+            self.injector
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .release_all();
+        }
+        self.bridge.update_telemetry(|t| {
+            t.sandbox_mode = enabled;
+        });
+    }
 }
 
 fn run_worker_loop(args: WorkerArgs) {
     let WorkerArgs {
-        config_path: _config_path,
         initial_config,
         initial_touchpad_sync,
+        initial_personal_profile,
         vision_loader,
         touchpad_sync_reader,
         skip_camera_enumeration,
@@ -793,7 +817,8 @@ fn run_worker_loop(args: WorkerArgs) {
         &pause_wake,
     );
     let effective_initial = effective_core_config(&initial_config, &initial_touchpad_sync);
-    let core = CorePipeline::new(effective_initial);
+    let mut core = CorePipeline::new(effective_initial);
+    core.set_personal_profile(initial_personal_profile);
     let mut state = WorkerState {
         config: initial_config,
         touchpad_sync: initial_touchpad_sync,
@@ -893,18 +918,17 @@ fn run_worker_loop(args: WorkerArgs) {
                         }
                     }
                 }
-                ControlCommand::SetSandboxMode(enabled) => {
-                    state.bridge.set_sandbox_flag(enabled);
-                    if enabled {
-                        state
-                            .injector
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .release_all();
-                    }
+                ControlCommand::ApplyPersonalProfile(next_profile) => {
+                    let accuracy = next_profile.as_ref().map(|p| p.train_accuracy);
+                    let calibrated = next_profile.is_some();
+                    state.core.set_personal_profile(next_profile.map(|p| *p));
                     state.bridge.update_telemetry(|t| {
-                        t.sandbox_mode = enabled;
+                        t.personal_click_calibrated = calibrated;
+                        t.personal_click_accuracy = accuracy;
                     });
+                }
+                ControlCommand::SetSandboxMode(enabled) => {
+                    state.set_sandbox_mode(enabled);
                 }
                 ControlCommand::RecalibrateReset => {
                     let _ = state.core.on_pause();
@@ -1009,6 +1033,11 @@ fn run_worker_loop(args: WorkerArgs) {
 
         let batch = state.core.update(vis_out.landmarks.as_ref(), dt);
         let next_state = state.core.state();
+        let display_landmarks = if vis_out.landmarks.is_some() {
+            state.core.latest_landmarks().copied().or(vis_out.landmarks)
+        } else {
+            None
+        };
 
         if !state.bridge.is_sandbox_mode() && !batch.is_empty() {
             let mut inj = state.injector.lock().unwrap_or_else(|e| e.into_inner());
@@ -1051,7 +1080,7 @@ fn run_worker_loop(args: WorkerArgs) {
                 width: frame.width,
                 height: frame.height,
                 rgb24: frame.rgb24,
-                landmarks: vis_out.landmarks,
+                landmarks: display_landmarks,
                 state: next_state,
                 mirror_horizontal: state.core.config().camera.mirror_horizontal,
                 sequence: frame.sequence,
@@ -1070,7 +1099,7 @@ fn run_worker_loop(args: WorkerArgs) {
             t.swipe_origin = state.core.swipe_origin();
             t.swipe_volume_active = state.core.is_volume_glide_active();
             t.paused = false;
-            t.latest_landmarks = vis_out.landmarks;
+            t.latest_landmarks = display_landmarks;
             t.latency = LatencySample {
                 capture_ms,
                 palm_ms: vis_out.timings.palm_ms,
@@ -1269,7 +1298,9 @@ fn push_log_entry(
 
 fn format_log_action(event: ActionEvent) -> Option<String> {
     match event {
-        ActionEvent::MoveRelative { .. } | ActionEvent::MoveAbsolute { .. } => None,
+        ActionEvent::MoveRelative { .. }
+        | ActionEvent::MoveAbsolute { .. }
+        | ActionEvent::ZoomModifier(_) => None,
         ActionEvent::MouseDown(b) => Some(format!("MouseDown({b:?})")),
         ActionEvent::MouseUp(b) => Some(format!("MouseUp({b:?})")),
         ActionEvent::Scroll {
@@ -1307,6 +1338,7 @@ mod tests {
             points: pts,
             confidence: 0.98,
             is_right_hand: true,
+            ..HandLandmarks::default()
         }
     }
 
@@ -1449,6 +1481,9 @@ mod tests {
             Ok(())
         }
         fn zoom_wheel(&mut self, _: i32) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        fn set_zoom_modifier(&mut self, _: bool) -> Result<(), PlatformError> {
             Ok(())
         }
         fn release_all(&mut self) {
@@ -1990,5 +2025,150 @@ mod tests {
         }));
         assert_eq!(start_attempts.load(Ordering::Relaxed), 3);
         rt.shutdown();
+    }
+
+    #[test]
+    fn runtime_applies_and_persists_personal_click_profile() {
+        use airbornesis_core::{
+            HandLandmarks, PersonalClickProfile, Vec3, fit_personal_click_profile,
+            landmarks::{
+                INDEX_DIP, INDEX_MCP, INDEX_PIP, INDEX_TIP, MIDDLE_MCP, MIDDLE_TIP, PINKY_MCP,
+                PINKY_TIP, RING_MCP, RING_TIP, THUMB_IP, THUMB_MCP, THUMB_TIP, WRIST,
+            },
+        };
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "airbornesis_rt_profile_test_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let cfg_path = dir.join("config.toml");
+
+        let make_pose = |mode: usize, i: usize| -> HandLandmarks {
+            let mut pts = [Vec3::ZERO; 21];
+            pts[WRIST] = Vec3::new(0.5, 0.7, 0.0);
+            pts[MIDDLE_MCP] = Vec3::new(0.5, 0.5, 0.0);
+            pts[INDEX_MCP] = Vec3::new(0.45, 0.51, 0.0);
+            pts[RING_MCP] = Vec3::new(0.55, 0.52, 0.0);
+            pts[PINKY_MCP] = Vec3::new(0.59, 0.54, 0.0);
+            pts[THUMB_MCP] = Vec3::new(0.42, 0.60, 0.0);
+            pts[THUMB_IP] = Vec3::new(0.40, 0.54, 0.0);
+            pts[INDEX_PIP] = Vec3::new(0.45, 0.43, 0.0);
+            pts[INDEX_DIP] = Vec3::new(0.45, 0.37, 0.0);
+            pts[INDEX_TIP] = Vec3::new(0.45 + i as f32 * 0.0005, 0.32, 0.0);
+            pts[MIDDLE_TIP] = Vec3::new(0.50, 0.30, 0.0);
+            pts[RING_TIP] = Vec3::new(0.55, 0.33, 0.0);
+            pts[PINKY_TIP] = Vec3::new(0.59, 0.38, 0.0);
+            pts[THUMB_TIP] = match mode {
+                0 => Vec3::new(0.36, 0.33, 0.0),
+                1 => Vec3::new(0.43, 0.33, 0.0),
+                _ => Vec3::new(0.50, 0.33, 0.0),
+            };
+            HandLandmarks {
+                points: pts,
+                world_points: None,
+                confidence: 0.98,
+                is_right_hand: true,
+            }
+        };
+
+        let open: Vec<_> = (0..15).map(|i| make_pose(0, i)).collect();
+        let left: Vec<_> = (0..15).map(|i| make_pose(1, i)).collect();
+        let right: Vec<_> = (0..15).map(|i| make_pose(2, i)).collect();
+        let (profile, _) = fit_personal_click_profile(&open, &left, &right).expect("fit profile");
+        let prof_path = AppConfig::personal_click_profile_path(&cfg_path);
+        profile.save_atomic(&prof_path).expect("save profile");
+        assert!(PersonalClickProfile::load_optional(&prof_path).is_ok());
+
+        let deps = fake_deps(
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(InjectorStats::default()),
+        );
+        let mut rt =
+            ControllerRuntime::start(cfg_path, AppConfig::default(), deps).expect("start runtime");
+
+        assert!(wait_until(Duration::from_secs(2), || {
+            rt.bridge().snapshot().personal_click_calibrated
+        }));
+        rt.bridge().send(ControlCommand::ApplyPersonalProfile(None));
+        assert!(wait_until(Duration::from_secs(2), || {
+            !rt.bridge().snapshot().personal_click_calibrated
+        }));
+
+        rt.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_log_action_ignores_zoom_modifier() {
+        assert!(format_log_action(ActionEvent::ZoomModifier(true)).is_none());
+        assert!(format_log_action(ActionEvent::ZoomModifier(false)).is_none());
+    }
+
+    #[test]
+    fn sandbox_mode_transition_resets_active_core_state_and_releases_injector() {
+        use airbornesis_core::landmarks::{
+            INDEX_TIP, MIDDLE_TIP, PINKY_MCP, PINKY_TIP, RING_MCP, RING_TIP, THUMB_IP, THUMB_TIP,
+        };
+
+        let mut cfg = AppConfig::default();
+        cfg.gestures.smooth_landmarks = false;
+        let mut core = CorePipeline::new(cfg.clone());
+        let lm = make_open_hand(0.50);
+        let _ = core.update(Some(&lm), 1.0 / 60.0);
+        let mut zoomed = make_open_hand(0.50);
+        zoomed.points[RING_TIP] = zoomed.points[RING_MCP];
+        zoomed.points[PINKY_TIP] = zoomed.points[PINKY_MCP];
+        zoomed.points[THUMB_IP] = Vec3::new(0.41, 0.56, 0.0);
+        zoomed.points[THUMB_TIP] = Vec3::new(0.32, 0.42, 0.0);
+        zoomed.points[INDEX_TIP] = Vec3::new(0.44, 0.28, 0.0);
+        zoomed.points[MIDDLE_TIP] = Vec3::new(0.55, 0.28, 0.0);
+        for _ in 0..8 {
+            let _ = core.update(Some(&zoomed), 1.0 / 60.0);
+        }
+        assert_eq!(core.state(), GestureState::ZoomActive);
+
+        let (bridge, _rx) = RuntimeBridge::new(TelemetrySnapshot::default());
+        let inj_stats = Arc::new(InjectorStats::default());
+        let injector: Arc<SharedInjector> = Arc::new(Mutex::new(Box::new(SpyInjector {
+            stats: Arc::clone(&inj_stats),
+        })));
+        let mut ws = WorkerState {
+            config: cfg.clone(),
+            touchpad_sync: TouchpadSwipeSyncStatus::default(),
+            vision: None,
+            core,
+            bridge,
+            pause_flag: Arc::new(AtomicBool::new(false)),
+            vision_blocked: Arc::new(AtomicBool::new(false)),
+            cam_reset_pending: Arc::new(AtomicBool::new(false)),
+            pause_wake: Arc::new((Mutex::new(()), Condvar::new())),
+            mailbox: Arc::new(LatestFrameMailbox::new()),
+            injector,
+            cam_params: Arc::new(Mutex::new(CameraParams::from_config(&cfg))),
+            cam_generation: Arc::new(AtomicU64::new(0)),
+            prev_frame_at: None,
+        };
+
+        ws.set_sandbox_mode(true);
+        assert_eq!(inj_stats.releases.load(Ordering::Relaxed), 1);
+        assert_eq!(ws.core.state(), GestureState::NoHand);
+        assert!(ws.bridge.is_sandbox_mode());
+
+        // Returning from sandbox after practicing gestures also resets core cleanly.
+        for _ in 0..8 {
+            let _ = ws.core.update(Some(&zoomed), 1.0 / 60.0);
+        }
+        assert_eq!(ws.core.state(), GestureState::ZoomActive);
+        ws.set_sandbox_mode(false);
+        assert_eq!(ws.core.state(), GestureState::NoHand);
+        assert!(!ws.bridge.is_sandbox_mode());
     }
 }

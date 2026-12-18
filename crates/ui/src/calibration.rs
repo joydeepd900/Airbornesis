@@ -1,7 +1,9 @@
-use std::time::Instant;
+use std::path::Path;
+use std::time::{Duration, Instant};
 
 use airbornesis_core::{
-    AppConfig, ControlCommand, GestureState, RuntimeBridge, TelemetrySnapshot, Vec2,
+    AppConfig, ControlCommand, GestureState, HandLandmarks, MIN_CALIBRATION_SAMPLES_PER_CLASS,
+    RuntimeBridge, TelemetrySnapshot, Vec2, fit_personal_click_profile,
 };
 use eframe::egui::{self, CornerRadius, Order, Stroke};
 
@@ -17,6 +19,21 @@ pub enum CalibrationStep {
     HandCheck,
     ComfortBox,
     PracticeSandbox,
+    PersonalClick,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+enum PersonalClickPhase {
+    #[default]
+    Ready,
+    RecordOpen,
+    RecordLeft,
+    RecordRight,
+    Complete {
+        elapsed_ms: u32,
+        acc_pct: u32,
+    },
+    Failed(String),
 }
 
 #[derive(Debug, Clone)]
@@ -32,6 +49,12 @@ pub struct CalibrationWizard {
     pub practiced_scroll: bool,
     prev_state: GestureState,
     scroll_value: f32,
+    personal_phase: PersonalClickPhase,
+    personal_phase_started: Option<Instant>,
+    open_samples: Vec<HandLandmarks>,
+    left_samples: Vec<HandLandmarks>,
+    right_samples: Vec<HandLandmarks>,
+    last_captured_lm: Option<HandLandmarks>,
 }
 
 impl Default for CalibrationWizard {
@@ -48,6 +71,12 @@ impl Default for CalibrationWizard {
             practiced_scroll: false,
             prev_state: GestureState::NoHand,
             scroll_value: 0.0,
+            personal_phase: PersonalClickPhase::Ready,
+            personal_phase_started: None,
+            open_samples: Vec::new(),
+            left_samples: Vec::new(),
+            right_samples: Vec::new(),
+            last_captured_lm: None,
         }
     }
 }
@@ -62,6 +91,119 @@ impl CalibrationWizard {
         bridge.send(ControlCommand::SetPaused(false));
     }
 
+    pub fn open_personal_click_and_enable_sandbox(&mut self, bridge: &RuntimeBridge) {
+        *self = Self {
+            open: true,
+            step: CalibrationStep::PersonalClick,
+            ..Self::default()
+        };
+        bridge.send(ControlCommand::SetSandboxMode(true));
+        bridge.send(ControlCommand::SetPaused(false));
+    }
+
+    pub fn start_personal_click_capture(&mut self, bridge: &RuntimeBridge) {
+        bridge.send(ControlCommand::SetSandboxMode(true));
+        bridge.send(ControlCommand::SetPaused(false));
+        self.personal_phase = PersonalClickPhase::RecordOpen;
+        self.personal_phase_started = Some(Instant::now());
+        self.open_samples.clear();
+        self.left_samples.clear();
+        self.right_samples.clear();
+        self.last_captured_lm = None;
+    }
+
+    pub fn step_personal_click_capture(
+        &mut self,
+        lm: &HandLandmarks,
+        phase_elapsed_s: f32,
+        config_path: &Path,
+        bridge: &RuntimeBridge,
+    ) {
+        let is_new_sample = self.last_captured_lm.as_ref() != Some(lm) && lm.confidence >= 0.50;
+        if is_new_sample {
+            self.last_captured_lm = Some(*lm);
+        }
+
+        match self.personal_phase {
+            PersonalClickPhase::RecordOpen => {
+                if is_new_sample {
+                    self.open_samples.push(*lm);
+                }
+                if phase_elapsed_s >= 1.5
+                    && self.open_samples.len() >= MIN_CALIBRATION_SAMPLES_PER_CLASS
+                {
+                    self.personal_phase = PersonalClickPhase::RecordLeft;
+                    self.personal_phase_started = Some(Instant::now());
+                } else if phase_elapsed_s >= 4.0 {
+                    self.personal_phase = PersonalClickPhase::Failed(
+                        "Not enough open-hand frames captured. Keep hand clearly in view."
+                            .to_string(),
+                    );
+                }
+            }
+            PersonalClickPhase::RecordLeft => {
+                if is_new_sample {
+                    self.left_samples.push(*lm);
+                }
+                if phase_elapsed_s >= 2.0
+                    && self.left_samples.len() >= MIN_CALIBRATION_SAMPLES_PER_CLASS
+                {
+                    self.personal_phase = PersonalClickPhase::RecordRight;
+                    self.personal_phase_started = Some(Instant::now());
+                } else if phase_elapsed_s >= 4.5 {
+                    self.personal_phase = PersonalClickPhase::Failed(
+                        "Not enough left-click pinch frames captured. Retry keeping hand visible."
+                            .to_string(),
+                    );
+                }
+            }
+            PersonalClickPhase::RecordRight => {
+                if is_new_sample {
+                    self.right_samples.push(*lm);
+                }
+                if phase_elapsed_s >= 2.0
+                    && self.right_samples.len() >= MIN_CALIBRATION_SAMPLES_PER_CLASS
+                {
+                    match fit_personal_click_profile(
+                        &self.open_samples,
+                        &self.left_samples,
+                        &self.right_samples,
+                    ) {
+                        Ok((profile, summary)) => {
+                            let prof_path = AppConfig::personal_click_profile_path(config_path);
+                            if let Err(err) = profile.save_atomic(&prof_path) {
+                                self.personal_phase = PersonalClickPhase::Failed(format!(
+                                    "Failed to save profile: {err}"
+                                ));
+                            } else {
+                                let elapsed_ms = summary.elapsed_ms.round() as u32;
+                                let acc_pct = (summary.train_accuracy * 100.0).round() as u32;
+                                bridge.send(ControlCommand::ApplyPersonalProfile(Some(Box::new(
+                                    profile,
+                                ))));
+                                self.personal_phase = PersonalClickPhase::Complete {
+                                    elapsed_ms,
+                                    acc_pct,
+                                };
+                            }
+                        }
+                        Err(err) => {
+                            self.personal_phase = PersonalClickPhase::Failed(err.to_string());
+                        }
+                    }
+                } else if phase_elapsed_s >= 4.5 {
+                    self.personal_phase = PersonalClickPhase::Failed(
+                        "Not enough right-click pinch frames captured. Retry keeping hand visible."
+                            .to_string(),
+                    );
+                }
+            }
+            PersonalClickPhase::Ready
+            | PersonalClickPhase::Complete { .. }
+            | PersonalClickPhase::Failed(_) => {}
+        }
+    }
+
     pub fn close_and_disable_sandbox(&mut self, bridge: &RuntimeBridge) {
         self.open = false;
         bridge.send(ControlCommand::SetSandboxMode(false));
@@ -72,6 +214,7 @@ impl CalibrationWizard {
         ctx: &egui::Context,
         telemetry: &TelemetrySnapshot,
         config: &mut AppConfig,
+        config_path: &Path,
         bridge: &RuntimeBridge,
     ) -> bool {
         if !self.open {
@@ -86,7 +229,7 @@ impl CalibrationWizard {
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .fixed_size(egui::vec2(520.0, 368.0))
+            .fixed_size(egui::vec2(560.0, 392.0))
             .open(&mut keep_open)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -100,8 +243,14 @@ impl CalibrationWizard {
                     ui.colored_label(TEXT_MUTED, "›");
                     step_badge(
                         ui,
-                        "3. Gesture Sandbox",
+                        "3. Sandbox",
                         self.step == CalibrationStep::PracticeSandbox,
+                    );
+                    ui.colored_label(TEXT_MUTED, "›");
+                    step_badge(
+                        ui,
+                        "4. Left-Click Fit",
+                        self.step == CalibrationStep::PersonalClick,
                     );
                 });
                 ui.add_space(6.0);
@@ -117,6 +266,9 @@ impl CalibrationWizard {
                     }
                     CalibrationStep::PracticeSandbox => {
                         self.ui_practice_sandbox(ui, telemetry);
+                    }
+                    CalibrationStep::PersonalClick => {
+                        self.ui_personal_click_fit(ctx, ui, telemetry, config_path, bridge);
                     }
                 }
 
@@ -150,8 +302,21 @@ impl CalibrationWizard {
                                     self.close_and_disable_sandbox(bridge);
                                     config_changed = true;
                                 }
+                                if ui.button("Optional Click Fit →").clicked() {
+                                    self.step = CalibrationStep::PersonalClick;
+                                }
                                 if ui.button("← Back").clicked() {
                                     self.step = CalibrationStep::ComfortBox;
+                                }
+                            }
+                            CalibrationStep::PersonalClick => {
+                                if primary_cta_button(ui, "Finish & Enable Live Control").clicked()
+                                {
+                                    self.close_and_disable_sandbox(bridge);
+                                    config_changed = true;
+                                }
+                                if ui.button("← Back").clicked() {
+                                    self.step = CalibrationStep::PracticeSandbox;
                                 }
                             }
                         },
@@ -354,6 +519,147 @@ impl CalibrationWizard {
             );
         });
     }
+
+    fn ui_personal_click_fit(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        telemetry: &TelemetrySnapshot,
+        config_path: &Path,
+        bridge: &RuntimeBridge,
+    ) {
+        ui.label(
+            egui::RichText::new("Step 4 — Personal 3-Pose Left-Click Calibration (Sandboxed)")
+                .font(semibold_font(16.0))
+                .color(TEXT_PRIMARY),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new(
+                "Teaches Airbornesis your natural slightly tilted Left-Click while separating Open Hover and Right-Click (~5.5 s total; hold each pose steady, local CPU only).",
+            )
+            .color(TEXT_MUTED),
+        );
+        ui.add_space(10.0);
+
+        if matches!(
+            self.personal_phase,
+            PersonalClickPhase::RecordOpen
+                | PersonalClickPhase::RecordLeft
+                | PersonalClickPhase::RecordRight
+        ) {
+            ctx.request_repaint_after(Duration::from_millis(33));
+            let elapsed = self
+                .personal_phase_started
+                .map_or(0.0, |t| t.elapsed().as_secs_f32());
+            if let Some(lm) = &telemetry.latest_landmarks {
+                self.step_personal_click_capture(lm, elapsed, config_path, bridge);
+            } else if elapsed >= 4.5 {
+                self.personal_phase = PersonalClickPhase::Failed(
+                    "No hand detected during calibration. Keep hand in view and retry.".to_string(),
+                );
+            }
+        }
+
+        match &self.personal_phase {
+            PersonalClickPhase::Ready => {
+                if telemetry.personal_click_calibrated {
+                    let pct = telemetry
+                        .personal_click_accuracy
+                        .map_or(100, |a| (a * 100.0).round() as u32);
+                    ui.colored_label(
+                        TEXT_PRIMARY,
+                        format!("Active profile loaded ({pct}% fit). Re-record anytime below:"),
+                    );
+                } else {
+                    ui.colored_label(
+                        TEXT_MUTED,
+                        "Phases: Hold 1.5s Open Hover  ->  Hold 2.0s Left-Click (tilted/straight)  ->  Hold 2.0s Right-Click",
+                    );
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if primary_cta_button(ui, "Start ~5.5s Calibration").clicked() {
+                        self.start_personal_click_capture(bridge);
+                    }
+                    if telemetry.personal_click_calibrated && ui.button("Clear Profile").clicked() {
+                        let prof_path = AppConfig::personal_click_profile_path(config_path);
+                        let _ = std::fs::remove_file(prof_path);
+                        bridge.send(ControlCommand::ApplyPersonalProfile(None));
+                    }
+                });
+            }
+            PersonalClickPhase::RecordOpen
+            | PersonalClickPhase::RecordLeft
+            | PersonalClickPhase::RecordRight => {
+                let elapsed = self
+                    .personal_phase_started
+                    .map_or(0.0, |t| t.elapsed().as_secs_f32());
+                let (title, target_s, count) = match self.personal_phase {
+                    PersonalClickPhase::RecordOpen => (
+                        "1/3 · Hold hand comfortably OPEN & hover lightly",
+                        1.5_f32,
+                        self.open_samples.len(),
+                    ),
+                    PersonalClickPhase::RecordLeft => (
+                        "2/3 · Hold natural TILTED Left-Click pinch steady (Thumb + Index)",
+                        2.0_f32,
+                        self.left_samples.len(),
+                    ),
+                    _ => (
+                        "3/3 · Hold natural Right-Click pinch steady (Thumb + Middle)",
+                        2.0_f32,
+                        self.right_samples.len(),
+                    ),
+                };
+                ui.label(
+                    egui::RichText::new(title)
+                        .font(semibold_font(14.0))
+                        .color(TEXT_PRIMARY),
+                );
+                ui.add_space(8.0);
+                ui.add(
+                    egui::ProgressBar::new((elapsed / target_s).clamp(0.0, 1.0))
+                        .fill(ACCENT_WHITE)
+                        .show_percentage()
+                        .text(format!("Captured {count} samples")),
+                );
+            }
+            PersonalClickPhase::Complete {
+                elapsed_ms,
+                acc_pct,
+            } => {
+                ui.horizontal(|ui| {
+                    status_dot(ui, STATUS_ACTIVE);
+                    ui.colored_label(
+                        TEXT_PRIMARY,
+                        format!(
+                            "Calibrated in {elapsed_ms} ms ({acc_pct}% fit · Protected vs Right-Click)"
+                        ),
+                    );
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Re-Record").clicked() {
+                        self.start_personal_click_capture(bridge);
+                    }
+                    if ui.button("Clear Profile").clicked() {
+                        let prof_path = AppConfig::personal_click_profile_path(config_path);
+                        let _ = std::fs::remove_file(prof_path);
+                        bridge.send(ControlCommand::ApplyPersonalProfile(None));
+                        self.personal_phase = PersonalClickPhase::Ready;
+                    }
+                });
+            }
+            PersonalClickPhase::Failed(msg) => {
+                ui.colored_label(TEXT_PRIMARY, msg);
+                ui.add_space(8.0);
+                if ui.button("Retry Calibration").clicked() {
+                    self.start_personal_click_capture(bridge);
+                }
+            }
+        }
+    }
 }
 
 #[must_use]
@@ -432,5 +738,165 @@ mod tests {
         let tiny = fit_comfort_box(Vec2::new(0.5, 0.5), Vec2::new(0.51, 0.51));
         assert!(tiny[2] - tiny[0] >= 0.10);
         assert!(tiny[3] - tiny[1] >= 0.10);
+    }
+
+    #[test]
+    fn personal_click_wizard_records_3_phases_fits_and_saves_profile() {
+        use airbornesis_core::{
+            HandLandmarks, PersonalClickProfile, Vec3,
+            landmarks::{
+                INDEX_DIP, INDEX_PIP, INDEX_TIP, MIDDLE_MCP, MIDDLE_TIP, PINKY_TIP, RING_TIP,
+                THUMB_TIP, WRIST,
+            },
+        };
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "airbornesis_cal_wizard_test_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let cfg_path = dir.join("config.toml");
+
+        let (bridge, cmd_rx) = RuntimeBridge::new(TelemetrySnapshot::default());
+        let mut wizard = CalibrationWizard::default();
+        wizard.open_personal_click_and_enable_sandbox(&bridge);
+        assert!(wizard.open);
+        assert_eq!(wizard.step, CalibrationStep::PersonalClick);
+
+        let base_hand = |idx_dx: f32, thumb_mid: bool| -> HandLandmarks {
+            let mut pts = [Vec3::ZERO; 21];
+            pts[WRIST] = Vec3::new(0.50, 0.72, 0.0);
+            pts[MIDDLE_MCP] = Vec3::new(0.50, 0.54, 0.0);
+            pts[INDEX_PIP] = Vec3::new(0.45, 0.44, 0.0);
+            pts[INDEX_DIP] = Vec3::new(0.45, 0.39, 0.0);
+            pts[INDEX_TIP] = Vec3::new(0.45 + idx_dx, 0.34, 0.0);
+            pts[MIDDLE_TIP] = Vec3::new(0.50, 0.31, 0.0);
+            pts[RING_TIP] = Vec3::new(0.55, 0.34, 0.0);
+            pts[PINKY_TIP] = Vec3::new(0.60, 0.39, 0.0);
+            pts[THUMB_TIP] = if thumb_mid {
+                Vec3::new(0.50, 0.345, 0.0)
+            } else {
+                Vec3::new(0.39 + idx_dx * 0.5, 0.35, 0.0)
+            };
+            HandLandmarks {
+                points: pts,
+                world_points: None,
+                confidence: 0.98,
+                is_right_hand: true,
+            }
+        };
+
+        wizard.start_personal_click_capture(&bridge);
+        for i in 0..16 {
+            let elapsed = if i == 15 { 1.6 } else { 0.05 * i as f32 };
+            wizard.step_personal_click_capture(
+                &base_hand(0.001 * i as f32, false),
+                elapsed,
+                &cfg_path,
+                &bridge,
+            );
+        }
+        for i in 0..16 {
+            let elapsed = if i == 15 { 2.1 } else { 0.05 * i as f32 };
+            let mut left = base_hand(0.03 + 0.001 * i as f32, false);
+            left.points[THUMB_TIP] = Vec3::new(0.43, 0.345, 0.0);
+            wizard.step_personal_click_capture(&left, elapsed, &cfg_path, &bridge);
+        }
+        for i in 0..16 {
+            let elapsed = if i == 15 { 2.1 } else { 0.05 * i as f32 };
+            wizard.step_personal_click_capture(
+                &base_hand(0.001 * i as f32, true),
+                elapsed,
+                &cfg_path,
+                &bridge,
+            );
+        }
+
+        let profile_path = AppConfig::personal_click_profile_path(&cfg_path);
+        let saved = PersonalClickProfile::load_optional(&profile_path)
+            .expect("read saved profile")
+            .expect("profile file written");
+        assert!(saved.train_accuracy >= 0.85);
+        let saw_apply = cmd_rx
+            .try_iter()
+            .any(|c| matches!(c, ControlCommand::ApplyPersonalProfile(Some(_))));
+        assert!(saw_apply, "must publish ApplyPersonalProfile(Some(_))");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn personal_click_wizard_rejects_unseparated_poses_without_saving_file() {
+        use airbornesis_core::{HandLandmarks, Vec3};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "airbornesis_cal_reject_test_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let cfg_path = dir.join("config.toml");
+
+        let (bridge, cmd_rx) = RuntimeBridge::new(TelemetrySnapshot::default());
+        let mut wizard = CalibrationWizard::default();
+        wizard.open_personal_click_and_enable_sandbox(&bridge);
+        wizard.start_personal_click_capture(&bridge);
+
+        let same_hand = |idx: usize| -> HandLandmarks {
+            let mut pts = [Vec3::ZERO; 21];
+            pts[0] = Vec3::new(0.50, 0.72, 0.0);
+            pts[9] = Vec3::new(0.50, 0.54, 0.0);
+            pts[8] = Vec3::new(0.45 + idx as f32 * 0.0002, 0.34, 0.0);
+            pts[12] = Vec3::new(0.50, 0.31, 0.0);
+            pts[4] = Vec3::new(0.39, 0.35, 0.0);
+            HandLandmarks {
+                points: pts,
+                world_points: None,
+                confidence: 0.98,
+                is_right_hand: true,
+            }
+        };
+
+        for step in 0..3 {
+            let done_t = if step == 0 { 1.6 } else { 2.1 };
+            for i in 0..16 {
+                let elapsed = if i == 15 { done_t } else { 0.05 * i as f32 };
+                wizard.step_personal_click_capture(
+                    &same_hand(i + step * 20),
+                    elapsed,
+                    &cfg_path,
+                    &bridge,
+                );
+            }
+        }
+
+        assert!(
+            matches!(wizard.personal_phase, PersonalClickPhase::Failed(_)),
+            "identical poses must transition to PersonalClickPhase::Failed, got {:?}",
+            wizard.personal_phase
+        );
+        assert!(
+            !AppConfig::personal_click_profile_path(&cfg_path).exists(),
+            "failed calibration must not write personal_click.toml"
+        );
+        assert!(
+            !cmd_rx
+                .try_iter()
+                .any(|c| matches!(c, ControlCommand::ApplyPersonalProfile(Some(_)))),
+            "failed calibration must not send ApplyPersonalProfile"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -15,7 +15,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 
 use crate::error::PlatformError;
-use crate::input::{InputInjector, normalized_to_u16};
+use crate::input::{InputInjector, apply_zoom_ctrl_transition, normalized_to_u16};
 
 const BTN_LEFT_BIT: u8 = 1 << 0;
 const BTN_RIGHT_BIT: u8 = 1 << 1;
@@ -194,16 +194,35 @@ impl InputInjector for WindowsInputInjector {
         if delta_hi_res == 0 {
             return Ok(());
         }
+        let wheel = Self::mouse_input(0, 0, delta_hi_res as u32, MOUSEEVENTF_WHEEL);
+        if (self.held_modifiers & MOD_CTRL_BIT) != 0 {
+            return Self::send_inputs(&[wheel]);
+        }
         self.held_modifiers |= MOD_CTRL_BIT;
-        let result = Self::send_inputs(&[
-            Self::key_input(VK_LCONTROL, KEYBD_EVENT_FLAGS(0)),
-            Self::mouse_input(0, 0, delta_hi_res as u32, MOUSEEVENTF_WHEEL),
-            Self::key_input(VK_LCONTROL, KEYEVENTF_KEYUP),
-        ]);
-        if result.is_ok() {
+        Self::send_inputs(&[Self::key_input(VK_LCONTROL, KEYBD_EVENT_FLAGS(0)), wheel])?;
+        thread::sleep(Duration::from_millis(8));
+        let release = Self::send_inputs(&[Self::key_input(VK_LCONTROL, KEYEVENTF_KEYUP)]);
+        if release.is_ok() {
             self.held_modifiers &= !MOD_CTRL_BIT;
         }
-        result
+        release
+    }
+
+    fn set_zoom_modifier(&mut self, held: bool) -> Result<(), PlatformError> {
+        apply_zoom_ctrl_transition(
+            &mut self.held_modifiers,
+            MOD_CTRL_BIT,
+            held,
+            |down| {
+                let flags = if down {
+                    KEYBD_EVENT_FLAGS(0)
+                } else {
+                    KEYEVENTF_KEYUP
+                };
+                Self::send_inputs(&[Self::key_input(VK_LCONTROL, flags)])
+            },
+            || thread::sleep(Duration::from_millis(4)),
+        )
     }
 
     fn release_all(&mut self) {
@@ -349,5 +368,32 @@ mod tests {
         assert_eq!(modifier_bit(VirtualKey::Alt), MOD_ALT_BIT);
         assert_eq!(modifier_bit(VirtualKey::Shift), MOD_SHIFT_BIT);
         assert_eq!(modifier_bit(VirtualKey::Tab), 0);
+    }
+
+    #[test]
+    fn windows_zoom_modifier_tracks_ctrl_bit_for_release_all() {
+        let mut held = 0u8;
+        assert!(crate::input::sync_zoom_ctrl_bit(
+            &mut held,
+            MOD_CTRL_BIT,
+            true
+        ));
+        assert_ne!(held & MOD_CTRL_BIT, 0);
+        assert!(!crate::input::sync_zoom_ctrl_bit(
+            &mut held,
+            MOD_CTRL_BIT,
+            true
+        ));
+        assert!(crate::input::sync_zoom_ctrl_bit(
+            &mut held,
+            MOD_CTRL_BIT,
+            false
+        ));
+        assert_eq!(held & MOD_CTRL_BIT, 0);
+        assert!(!crate::input::sync_zoom_ctrl_bit(
+            &mut held,
+            MOD_CTRL_BIT,
+            false
+        ));
     }
 }

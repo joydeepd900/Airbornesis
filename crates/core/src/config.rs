@@ -158,6 +158,10 @@ pub struct PointerConfig {
     pub deadzone: f32,
     pub click_lookback_ms: u32,
     pub drag_hold_ms: u32,
+    /// Snap quick repeat left-clicks back toward the first click target (`0` disables).
+    pub double_click_snap_ms: u32,
+    /// Adaptively calm sub-tremor cursor micro-jitter during stationary hover without adding sweep lag.
+    pub dwell_damping: bool,
     pub active_zone: [f32; 4],
 }
 
@@ -169,9 +173,11 @@ impl Default for PointerConfig {
             acceleration: 1.0,
             smoothness: 0.55,
             predictive_lead_ms: 15,
-            deadzone: 0.0012,
+            deadzone: 0.0006,
             click_lookback_ms: 80,
-            drag_hold_ms: 300,
+            drag_hold_ms: 240,
+            double_click_snap_ms: 420,
+            dwell_damping: false,
             active_zone: [0.15, 0.15, 0.85, 0.85],
         }
     }
@@ -182,6 +188,10 @@ impl Default for PointerConfig {
 pub struct GesturesConfig {
     pub pinch_enter_ratio: f32,
     pub pinch_exit_ratio: f32,
+    /// Assist tilted/foreshortened Left-Click pinches via 3D world landmarks and Index DIP/PIP contact.
+    pub tilt_pinch_assist: bool,
+    /// Apply gentle temporal One Euro smoothing across gesture landmarks (excluding pointer anchor).
+    pub smooth_landmarks: bool,
     pub enable_right_click: bool,
     pub enable_middle_click: bool,
     pub enable_scroll: bool,
@@ -190,6 +200,7 @@ pub struct GesturesConfig {
     pub scroll_axis_lock: bool,
     pub scroll_inertia: bool,
     pub enable_zoom: bool,
+    pub zoom_speed: f32,
     pub enable_three_finger_swipe: bool,
     pub enable_four_finger_swipe: bool,
     pub swap_swipe_fingers: bool,
@@ -206,6 +217,8 @@ impl Default for GesturesConfig {
         Self {
             pinch_enter_ratio: 0.28,
             pinch_exit_ratio: 0.38,
+            tilt_pinch_assist: true,
+            smooth_landmarks: true,
             enable_right_click: true,
             enable_middle_click: true,
             enable_scroll: true,
@@ -214,6 +227,7 @@ impl Default for GesturesConfig {
             scroll_axis_lock: true,
             scroll_inertia: true,
             enable_zoom: true,
+            zoom_speed: 1.0,
             enable_three_finger_swipe: true,
             enable_four_finger_swipe: true,
             swap_swipe_fingers: false,
@@ -342,9 +356,10 @@ impl AppConfig {
         self.pointer.acceleration = clamp_finite(self.pointer.acceleration, 0.0, 1.0, 1.0);
         self.pointer.smoothness = clamp_finite(self.pointer.smoothness, 0.0, 1.0, 0.55);
         self.pointer.predictive_lead_ms = self.pointer.predictive_lead_ms.clamp(0, 25);
-        self.pointer.deadzone = clamp_finite(self.pointer.deadzone, 0.0, 0.005, 0.0012);
+        self.pointer.deadzone = clamp_finite(self.pointer.deadzone, 0.0, 0.005, 0.0006);
         self.pointer.click_lookback_ms = self.pointer.click_lookback_ms.clamp(0, 140);
         self.pointer.drag_hold_ms = self.pointer.drag_hold_ms.clamp(100, 700);
+        self.pointer.double_click_snap_ms = self.pointer.double_click_snap_ms.min(800);
 
         let mut x_min = clamp_finite(self.pointer.active_zone[0], 0.0, 1.0, 0.15);
         let mut y_min = clamp_finite(self.pointer.active_zone[1], 0.0, 1.0, 0.15);
@@ -368,6 +383,7 @@ impl AppConfig {
             self.gestures.pinch_exit_ratio = (self.gestures.pinch_enter_ratio + 0.04).min(0.75);
         }
         self.gestures.scroll_speed = clamp_finite(self.gestures.scroll_speed, 0.3, 3.0, 1.0);
+        self.gestures.zoom_speed = clamp_finite(self.gestures.zoom_speed, 0.3, 3.0, 1.0);
     }
 
     #[must_use]
@@ -408,56 +424,73 @@ impl AppConfig {
         }
     }
 
-    /// Writes configuration atomically via sibling temp file + sync + rename.
-    pub fn save_atomic(&self, path: &Path) -> Result<(), ConfigError> {
-        let parent = path
+    /// Resolves the sibling `personal_click.toml` path alongside `config_path`.
+    #[must_use]
+    pub fn personal_click_profile_path(config_path: &Path) -> std::path::PathBuf {
+        let parent = config_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent).map_err(|source| ConfigError::Io {
-            path: parent.display().to_string(),
-            source,
-        })?;
+        parent.join("personal_click.toml")
+    }
 
+    /// Writes configuration atomically via sibling temp file + sync + rename.
+    pub fn save_atomic(&self, path: &Path) -> Result<(), ConfigError> {
         let validated = self.clone().validated();
         let serialized = validated.to_toml_string()?;
-
-        let file_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("config.toml");
-        let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_name = format!(".{file_name}.tmp.{}.{seq}", std::process::id());
-        let tmp_path = parent.join(tmp_name);
-
-        let write_result = (|| -> std::io::Result<()> {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)?;
-            file.write_all(serialized.as_bytes())?;
-            file.sync_all()?;
-            Ok(())
-        })();
-
-        if let Err(source) = write_result {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(ConfigError::Io {
-                path: tmp_path.display().to_string(),
-                source,
-            });
-        }
-
-        if let Err(source) = fs::rename(&tmp_path, path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(ConfigError::Io {
-                path: path.display().to_string(),
-                source,
-            });
-        }
-
-        Ok(())
+        write_atomic_toml(path, &serialized, "config.toml")
     }
+}
+
+pub(crate) fn write_atomic_toml(
+    path: &Path,
+    serialized: &str,
+    default_name: &str,
+) -> Result<(), ConfigError> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|source| ConfigError::Io {
+        path: parent.display().to_string(),
+        source,
+    })?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(default_name);
+    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".{file_name}.tmp.{}.{seq}", std::process::id());
+    let tmp_path = parent.join(tmp_name);
+
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(serialized.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(source) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(ConfigError::Io {
+            path: tmp_path.display().to_string(),
+            source,
+        });
+    }
+
+    if let Err(source) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(ConfigError::Io {
+            path: path.display().to_string(),
+            source,
+        });
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -512,7 +545,10 @@ mod tests {
         );
         assert_eq!(parsed.general.toggle_hotkey, "Ctrl+Shift+Alt+A");
         assert_eq!(parsed.pointer.predictive_lead_ms, 15);
-        assert_eq!(parsed.pointer.drag_hold_ms, 300);
+        assert_eq!(parsed.pointer.drag_hold_ms, 240);
+        assert!((parsed.pointer.deadzone - 0.0006).abs() < 1e-6);
+        assert!(!parsed.pointer.dwell_damping);
+        assert!((parsed.gestures.zoom_speed - 1.0).abs() < 1e-6);
     }
 
     #[test]
@@ -708,6 +744,50 @@ swipe_vertical_action = "volume"
         cfg.camera.crowd_filter = true;
         let toml_str = cfg.to_toml_string().expect("serialize");
         assert!(toml_str.contains("crowd_filter = true"));
+        assert_eq!(
+            AppConfig::from_toml_str(&toml_str).expect("round-trip"),
+            cfg
+        );
+    }
+
+    #[test]
+    fn click_and_jitter_config_defaults_and_legacy_round_trip() {
+        let legacy = AppConfig::from_toml_str(
+            "version = 1\n[pointer]\nsensitivity = 1.1\n[gestures]\nenable_scroll = true\n",
+        )
+        .expect("legacy config without new click/jitter keys");
+        assert_eq!(legacy.pointer.double_click_snap_ms, 420);
+        assert!(!legacy.pointer.dwell_damping);
+        assert!((legacy.pointer.deadzone - 0.0006).abs() < 1e-6);
+        assert!((legacy.gestures.zoom_speed - 1.0).abs() < 1e-6);
+        assert!(legacy.gestures.tilt_pinch_assist);
+        assert!(legacy.gestures.smooth_landmarks);
+
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.pointer.double_click_snap_ms, 420);
+        assert!(!cfg.pointer.dwell_damping);
+        assert!((cfg.pointer.deadzone - 0.0006).abs() < 1e-6);
+        assert!((cfg.gestures.zoom_speed - 1.0).abs() < 1e-6);
+        assert!(cfg.gestures.tilt_pinch_assist);
+        assert!(cfg.gestures.smooth_landmarks);
+
+        cfg.pointer.double_click_snap_ms = 5000;
+        cfg.gestures.zoom_speed = 9.0;
+        cfg.validate();
+        assert_eq!(cfg.pointer.double_click_snap_ms, 800);
+        assert!((cfg.gestures.zoom_speed - 3.0).abs() < 1e-6);
+
+        cfg.pointer.double_click_snap_ms = 350;
+        cfg.pointer.dwell_damping = true;
+        cfg.gestures.zoom_speed = 1.45;
+        cfg.gestures.tilt_pinch_assist = false;
+        cfg.gestures.smooth_landmarks = false;
+        let toml_str = cfg.to_toml_string().expect("serialize");
+        assert!(toml_str.contains("double_click_snap_ms = 350"));
+        assert!(toml_str.contains("dwell_damping = true"));
+        assert!(toml_str.contains("zoom_speed = 1.45"));
+        assert!(toml_str.contains("tilt_pinch_assist = false"));
+        assert!(toml_str.contains("smooth_landmarks = false"));
         assert_eq!(
             AppConfig::from_toml_str(&toml_str).expect("round-trip"),
             cfg

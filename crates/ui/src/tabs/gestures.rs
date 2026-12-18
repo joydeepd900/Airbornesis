@@ -38,6 +38,18 @@ impl PinchPreset {
 }
 
 pub fn show(ui: &mut egui::Ui, config: &mut AppConfig, telemetry: &TelemetrySnapshot) -> bool {
+    let mut open_cal = false;
+    let mut clear_cal = false;
+    show_with_actions(ui, config, telemetry, &mut open_cal, &mut clear_cal)
+}
+
+pub fn show_with_actions(
+    ui: &mut egui::Ui,
+    config: &mut AppConfig,
+    telemetry: &TelemetrySnapshot,
+    open_personal_calibrator: &mut bool,
+    clear_personal_profile: &mut bool,
+) -> bool {
     let sync_active = config.gestures.sync_touchpad_swipes && telemetry.touchpad_sync.supported;
     let (three_tag, four_tag) = finger_role_tags(config.gestures.swap_swipe_fingers);
 
@@ -113,6 +125,63 @@ pub fn show(ui: &mut egui::Ui, config: &mut AppConfig, telemetry: &TelemetrySnap
                                 config.gestures.pinch_exit_ratio = exit;
                                 *changed = true;
                             }
+                        },
+                    );
+                    setting_row(
+                        ui,
+                        "Tilt Pinch Assist",
+                        Some("3D world & lateral DIP fallback on slight hand tilt"),
+                        true,
+                        false,
+                        |ui| {
+                            *changed |= pill_toggle_switch(
+                                ui,
+                                &mut config.gestures.tilt_pinch_assist,
+                                "Tilt Pinch Assist",
+                            )
+                            .changed();
+                        },
+                    );
+                    setting_row(
+                        ui,
+                        "Smooth Landmarks",
+                        Some("Filter skeleton jitter without delaying pointer anchor"),
+                        true,
+                        false,
+                        |ui| {
+                            *changed |= pill_toggle_switch(
+                                ui,
+                                &mut config.gestures.smooth_landmarks,
+                                "Smooth Landmarks",
+                            )
+                            .changed();
+                        },
+                    );
+                    let personal_sub = if telemetry.personal_click_calibrated {
+                        let pct = telemetry
+                            .personal_click_accuracy
+                            .map_or(100, |a| (a * 100.0).round() as u32);
+                        format!("Calibrated ({pct}% fit) · Guarded vs Right-Click")
+                    } else {
+                        "Optional ~5s 3-pose left-click fit (sandboxed)".to_string()
+                    };
+                    setting_row(
+                        ui,
+                        "Personal Click",
+                        Some(&personal_sub),
+                        true,
+                        false,
+                        |ui| {
+                            ui.horizontal(|ui| {
+                                if ui.button("Calibrate…").clicked() {
+                                    *open_personal_calibrator = true;
+                                }
+                                if telemetry.personal_click_calibrated
+                                    && ui.button("Clear").clicked()
+                                {
+                                    *clear_personal_profile = true;
+                                }
+                            });
                         },
                     );
 
@@ -219,6 +288,23 @@ pub fn show(ui: &mut egui::Ui, config: &mut AppConfig, telemetry: &TelemetrySnap
                                 "Pinch Zoom",
                             )
                             .changed();
+                        },
+                    );
+                    setting_row(
+                        ui,
+                        "Zoom Speed",
+                        Some("Pinch zoom multiplier"),
+                        true,
+                        true,
+                        |ui| {
+                            *changed |= minimal_slider_f32(
+                                ui,
+                                &mut config.gestures.zoom_speed,
+                                0.3..=3.0,
+                                0.05,
+                                2,
+                                "x",
+                            );
                         },
                     );
                     let three_helper = format!("Active on {three_tag} fingertip box");
@@ -566,5 +652,112 @@ mod tests {
             _ => false,
         });
         assert!(has_label);
+    }
+
+    #[test]
+    fn gestures_tab_renders_tilt_assist_and_smooth_landmarks_rows() {
+        let mut cfg = AppConfig::default();
+        let snap = TelemetrySnapshot::default();
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 720.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show(ui, &mut cfg, &snap);
+            },
+        );
+        out.textures_delta.clear();
+        let texts: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts.iter().any(|t| t.contains("Tilt Pinch Assist")),
+            "Gestures tab must render Tilt Pinch Assist toggle"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("Smooth Landmarks")),
+            "Gestures tab must render Smooth Landmarks toggle"
+        );
+    }
+
+    #[test]
+    fn gestures_tab_renders_personal_click_launcher_and_status() {
+        let mut cfg = AppConfig::default();
+        let snap = TelemetrySnapshot {
+            personal_click_calibrated: true,
+            personal_click_accuracy: Some(0.96),
+            ..TelemetrySnapshot::default()
+        };
+        let mut open_req = false;
+        let mut clear_req = false;
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 720.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show_with_actions(ui, &mut cfg, &snap, &mut open_req, &mut clear_req);
+            },
+        );
+        out.textures_delta.clear();
+        let texts: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(|t| t.contains("Personal Click")));
+        assert!(texts.iter().any(|t| t.contains("Calibrate")));
+        assert!(texts.iter().any(|t| t.contains("96%")));
+    }
+
+    #[test]
+    fn gestures_tab_renders_zoom_speed_slider() {
+        for height in [720.0_f32, 540.0_f32] {
+            let mut cfg = AppConfig::default();
+            let snap = TelemetrySnapshot::default();
+            let ctx = egui::Context::default();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, height),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = show(ui, &mut cfg, &snap);
+                },
+            );
+            out.textures_delta.clear();
+            let texts: Vec<String> = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                texts.iter().any(|t| t.contains("Zoom Speed")),
+                "Gestures tab must render Zoom Speed slider at 800x{height}"
+            );
+        }
     }
 }

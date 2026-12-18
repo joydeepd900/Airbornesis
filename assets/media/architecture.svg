@@ -84,7 +84,7 @@
   <rect x="46" y="298" width="268" height="76" rx="8" fill="#0E0E11" stroke="#26262C" />
   <text x="180" y="317" text-anchor="middle" fill="#F4F4F5" font-family="Plus Jakarta Sans, Inter, Segoe UI, Arial, sans-serif" font-size="12" font-weight="600">Monochrome Studio UI (Glow)</text>
   <text x="180" y="335" text-anchor="middle" fill="#8B8B94" font-family="JetBrains Mono, Consolas, monospace" font-size="10">Full-bleed Live Stage + Stacked HUD</text>
-  <text x="180" y="352" text-anchor="middle" fill="#8B8B94" font-family="JetBrains Mono, Consolas, monospace" font-size="10">Curved Nav + 3-Step Calibrate</text>
+  <text x="180" y="352" text-anchor="middle" fill="#8B8B94" font-family="JetBrains Mono, Consolas, monospace" font-size="10">Curved Nav + 4-Step Calibrate</text>
   <text x="180" y="367" text-anchor="middle" fill="#8B8B94" font-family="JetBrains Mono, Consolas, monospace" font-size="10">0% UI overhead when hidden</text>
   <rect x="328" y="298" width="268" height="76" rx="8" fill="#0E0E11" stroke="#26262C" />
   <text x="462" y="317" text-anchor="middle" fill="#F4F4F5" font-family="Plus Jakarta Sans, Inter, Segoe UI, Arial, sans-serif" font-size="12" font-weight="600">System Integration &amp; Safety</text>
