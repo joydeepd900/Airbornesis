@@ -23,6 +23,9 @@ const EMBEDDED_HANDPOSE_ONNX: &[u8] =
     include_bytes!("../../../assets/models/handpose_estimation_mediapipe_2023feb.onnx");
 
 const HAND_CONFIDENCE_THRESHOLD: f32 = 0.50;
+/// HandNet was trained on `2.6x` palm ROIs (measured hand-normalized optimum: `2.26x–2.60x`).
+/// Using `2.35x` for HandNet tracking prevents tight wrist clipping on curled fists/swipes at distance.
+const HAND_NET_TRACKING_ROI_SCALE: f32 = 2.35;
 const TRACKING_LOSS_FRAMES: u32 = 3;
 const PALM_MEMORY_TTL: Duration = Duration::from_secs(4);
 const CROWD_MIN_FOREGROUND_NORM: f32 = 0.055;
@@ -350,6 +353,14 @@ impl VisionPipeline {
         self.active_backend
     }
 
+    #[must_use]
+    const fn tracking_roi_scale(&self) -> f32 {
+        match self.active_backend {
+            LandmarkBackend::MediaPipe => 2.0,
+            LandmarkBackend::HandNet => HAND_NET_TRACKING_ROI_SCALE,
+        }
+    }
+
     #[cfg(feature = "dev-capture")]
     #[must_use]
     pub fn ort_environment(&self) -> &Environment {
@@ -471,11 +482,12 @@ impl VisionPipeline {
                         config.camera.crowd_filter,
                         confirm_now,
                     );
-                    self.prev_roi = Some(HandRoi::from_landmarks_stabilized(
+                    self.prev_roi = Some(HandRoi::from_landmarks_stabilized_with_scale(
                         &raw_lm.points,
                         width,
                         height,
                         None,
+                        self.tracking_roi_scale(),
                     ));
                     self.prev_unmirrored_lm = Some(raw_lm.points);
                     let output_lm = apply_mirror(raw_lm, config.camera.mirror_horizontal);
@@ -583,11 +595,12 @@ impl VisionPipeline {
                     config.camera.crowd_filter,
                     confirm_now,
                 );
-                self.prev_roi = Some(HandRoi::from_landmarks_stabilized(
+                self.prev_roi = Some(HandRoi::from_landmarks_stabilized_with_scale(
                     &raw_lm.points,
                     width,
                     height,
                     self.prev_roi,
+                    self.tracking_roi_scale(),
                 ));
                 self.prev_unmirrored_lm = Some(raw_lm.points);
                 let output_lm = apply_mirror(raw_lm, config.camera.mirror_horizontal);

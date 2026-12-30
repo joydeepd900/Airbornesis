@@ -52,6 +52,17 @@ impl HandRoi {
     /// Derives the next-frame tracking ROI from previous unmirrored 21 landmarks.
     #[must_use]
     pub fn from_landmarks(points: &[Vec3; 21], img_width: u32, img_height: u32) -> Self {
+        Self::from_landmarks_with_scale(points, img_width, img_height, 2.0)
+    }
+
+    /// Derives the next-frame tracking ROI with a custom bounding-box scale multiplier.
+    #[must_use]
+    pub fn from_landmarks_with_scale(
+        points: &[Vec3; 21],
+        img_width: u32,
+        img_height: u32,
+        roi_scale: f32,
+    ) -> Self {
         let w = img_width.max(1) as f32;
         let h = img_height.max(1) as f32;
         let wrist = Vec2::new(points[0].x * w, points[0].y * h);
@@ -83,7 +94,7 @@ impl HandRoi {
 
         let center_x = wrist.x + u_mid * cos_t - v_mid * sin_t;
         let center_y = wrist.y + u_mid * sin_t + v_mid * cos_t;
-        let size = 2.0 * bw.max(bh);
+        let size = roi_scale.max(1.0) * bw.max(bh);
 
         Self {
             center_x,
@@ -102,7 +113,19 @@ impl HandRoi {
         img_height: u32,
         prev_roi: Option<Self>,
     ) -> Self {
-        let raw = Self::from_landmarks(points, img_width, img_height);
+        Self::from_landmarks_stabilized_with_scale(points, img_width, img_height, prev_roi, 2.0)
+    }
+
+    /// Stabilized tracking ROI helper with a configurable bounding-box scale multiplier.
+    #[must_use]
+    pub fn from_landmarks_stabilized_with_scale(
+        points: &[Vec3; 21],
+        img_width: u32,
+        img_height: u32,
+        prev_roi: Option<Self>,
+        roi_scale: f32,
+    ) -> Self {
+        let raw = Self::from_landmarks_with_scale(points, img_width, img_height, roi_scale);
         let Some(prev) = prev_roi else {
             return raw;
         };
