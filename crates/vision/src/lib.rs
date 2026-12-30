@@ -5,6 +5,8 @@
 
 pub mod anchors;
 pub mod error;
+#[cfg(feature = "dev-capture")]
+pub mod hand_net;
 pub mod landmarks;
 pub mod palm;
 #[cfg(feature = "dev-capture")]
@@ -15,6 +17,13 @@ pub mod session;
 
 pub use anchors::{NUM_PALM_ANCHORS, PALM_INPUT_SIZE, SsdAnchor, generate_palm_anchors};
 pub use error::VisionError;
+#[cfg(feature = "dev-capture")]
+pub use hand_net::{
+    HAND_NET_NUM_KEYPOINTS, HAND_NET_PRESENCE_THRESHOLD, HAND_NET_SIMCC_BINS, HAND_NET_SIMCC_LEN,
+    HAND_NET_SOFT_ARGMAX_RADIUS, HAND_NET_SOFT_ARGMAX_TAU, HandNetRawOutput, HandNetResult,
+    HandNetSession, SimccDecodeMode, decode_hand_net_result, decode_simcc_2d, decode_simcc_axis,
+    sigmoid,
+};
 pub use landmarks::{
     HandLandmarkEstimator, decode_hand_landmarks, decode_hand_landmarks_with_world,
 };

@@ -217,6 +217,29 @@ impl VisionPipeline {
         &self._env
     }
 
+    #[cfg(feature = "dev-capture")]
+    pub fn detect_palm_roi_filtered(
+        &mut self,
+        rgb: &[u8],
+        width: u32,
+        height: u32,
+        crowd_filter: bool,
+    ) -> Result<(Option<HandRoi>, f32), VisionError> {
+        let opts = PalmSelectOptions {
+            prev_center: None,
+            min_box_px: if crowd_filter {
+                CROWD_MIN_FOREGROUND_NORM * width.min(height) as f32
+            } else {
+                0.0
+            },
+            prefer_foreground_size: true,
+        };
+        let t0 = Instant::now();
+        let det = self.palm.detect_filtered(rgb, width, height, opts)?;
+        let palm_ms = t0.elapsed().as_secs_f32() * 1000.0;
+        Ok((det.map(|d| HandRoi::from_palm_detection(&d)), palm_ms))
+    }
+
     pub fn reset_tracking(&mut self) {
         self.mode = TrackingMode::Searching;
         self.prev_roi = None;

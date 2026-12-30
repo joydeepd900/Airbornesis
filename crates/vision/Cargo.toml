@@ -30,3 +30,7 @@ image.workspace = true
 [[example]]
 name = "smoke_path_b"
 required-features = ["dev-capture"]
+
+[[example]]
+name = "smoke_path_c"
+required-features = ["dev-capture"]

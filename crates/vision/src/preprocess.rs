@@ -153,6 +153,21 @@ impl HandRoi {
             self.center_y + tilde_u * sin_t + tilde_v * cos_t,
         )
     }
+
+    /// Maps a crop pixel coordinate `(u, v) in [0, crop_size)^2` back to source camera pixel.
+    #[cfg(feature = "dev-capture")]
+    #[must_use]
+    pub fn unproject_pixel_sized(&self, u: f32, v: f32, crop_size: usize) -> Vec2 {
+        let inv = 1.0 / crop_size.max(1) as f32;
+        let tilde_u = (u * inv - 0.5) * self.size;
+        let tilde_v = (v * inv - 0.5) * self.size;
+        let cos_t = self.angle_rad.cos();
+        let sin_t = self.angle_rad.sin();
+        Vec2::new(
+            self.center_x + tilde_u * cos_t - tilde_v * sin_t,
+            self.center_y + tilde_u * sin_t + tilde_v * cos_t,
+        )
+    }
 }
 
 #[must_use]

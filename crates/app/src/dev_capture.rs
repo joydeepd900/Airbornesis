@@ -14,9 +14,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use airbornesis_core::AppConfig;
 use airbornesis_platform::{CameraFactory, LatestFrameMailbox, NokhwaCameraFactory};
 use airbornesis_vision::{
-    ACTION_INPUT_SIZE, ACTION_TENSOR_LEN, HAND_INPUT_SIZE, HAND_TENSOR_LEN, HandRoi,
-    PATH_B_CLASS_NAMES, PathBActionSession, TrackingMode, VisionPipeline, softmax_top1,
-    warp_roi_rgb24, warp_roi_rgb24_nchw_f32, warp_roi_rgb24_u8,
+    ACTION_INPUT_SIZE, ACTION_TENSOR_LEN, HAND_INPUT_SIZE, HAND_NET_NUM_KEYPOINTS,
+    HAND_NET_SOFT_ARGMAX_RADIUS, HAND_NET_SOFT_ARGMAX_TAU, HAND_TENSOR_LEN, HandNetSession,
+    HandRoi, PATH_B_CLASS_NAMES, PATH_B_NUM_CLASSES, PathBActionSession, SimccDecodeMode,
+    TrackingMode, VisionPipeline, decode_hand_net_result, softmax_top1, warp_roi_rgb24,
+    warp_roi_rgb24_nchw_f32, warp_roi_rgb24_u8,
 };
 use eframe::egui::{
     self, Color32, ColorImage, Key, Pos2, Rect, Stroke, TextureHandle, TextureOptions, Vec2,
@@ -27,6 +29,8 @@ pub const DEFAULT_PARITY_COUNT: usize = 20;
 pub const DEFAULT_BENCH_FRAMES: usize = 300;
 pub const DEFAULT_PATH_B_MODEL: &str = "../airbornesis-ml/storage/checkpoints/path_b_int8.onnx";
 pub const DEFAULT_PATH_B_THREADS: usize = 2;
+pub const DEFAULT_PATH_C_MODEL: &str = "../airbornesis-ml/storage/checkpoints/hand_net_int8.onnx";
+pub const DEFAULT_PATH_C_THREADS: usize = 2;
 
 const CROP_SIZE: usize = 192;
 const CROP_LEN_U8: usize = CROP_SIZE * CROP_SIZE * 3;
@@ -475,6 +479,772 @@ fn mean_and_p95(values: &mut [f64]) -> (f64, f64) {
     let mean = values.iter().sum::<f64>() / values.len() as f64;
     let p95_idx = ((values.len() - 1) as f64 * 0.95).round() as usize;
     (mean, values[p95_idx.min(values.len() - 1)])
+}
+
+fn median_and_p95(values: &mut [f64]) -> (f64, f64) {
+    if values.is_empty() {
+        return (0.0, 0.0);
+    }
+    values.sort_by(|a, b| a.total_cmp(b));
+    let mid = values.len() / 2;
+    let med = if values.len().is_multiple_of(2) {
+        0.5 * (values[mid - 1] + values[mid])
+    } else {
+        values[mid]
+    };
+    let p95_idx = ((values.len() - 1) as f64 * 0.95).round() as usize;
+    (med, values[p95_idx.min(values.len() - 1)])
+}
+
+const STEADY_WINDOW_FRAMES: usize = 10;
+const STEADY_WRIST_SPAN_PX: f32 = 2.0;
+
+#[derive(Default)]
+struct FrameTipDeltas {
+    prev: Option<((f32, f32), (f32, f32))>,
+    thumb: Vec<f64>,
+    index: Vec<f64>,
+}
+
+impl FrameTipDeltas {
+    fn push(&mut self, thumb: (f32, f32), index: (f32, f32)) {
+        if let Some((pt, pi)) = self.prev {
+            self.thumb
+                .push(f64::from((thumb.0 - pt.0).hypot(thumb.1 - pt.1)));
+            self.index
+                .push(f64::from((index.0 - pi.0).hypot(index.1 - pi.1)));
+        }
+        self.prev = Some((thumb, index));
+    }
+
+    fn break_streak(&mut self) {
+        self.prev = None;
+    }
+
+    fn summary(&mut self) -> ((f64, f64), (f64, f64), usize) {
+        let n = self.thumb.len();
+        (
+            median_and_p95(&mut self.thumb),
+            median_and_p95(&mut self.index),
+            n,
+        )
+    }
+}
+
+struct JitterSample {
+    wrist: (f32, f32),
+    thumb: (f32, f32),
+    index: (f32, f32),
+}
+
+struct ShadowJitterSummary {
+    windows: usize,
+    mp: (f64, f64),
+    arg: (f64, f64),
+    soft: (f64, f64),
+}
+
+#[derive(Default)]
+struct JitterTracker {
+    window: std::collections::VecDeque<JitterSample>,
+    thumb_stds: Vec<f64>,
+    index_stds: Vec<f64>,
+}
+
+impl JitterTracker {
+    fn break_streak(&mut self) {
+        self.window.clear();
+    }
+
+    fn push(&mut self, wrist: (f32, f32), thumb: (f32, f32), index: (f32, f32)) {
+        self.window.push_back(JitterSample {
+            wrist,
+            thumb,
+            index,
+        });
+        if self.window.len() > STEADY_WINDOW_FRAMES {
+            let _ = self.window.pop_front();
+        }
+        if self.window.len() < STEADY_WINDOW_FRAMES
+            || !wrist_window_is_steady(&self.window, |s| s.wrist)
+        {
+            return;
+        }
+        self.thumb_stds
+            .push(window_radial_std(&self.window, |s| s.thumb));
+        self.index_stds
+            .push(window_radial_std(&self.window, |s| s.index));
+    }
+
+    fn summary(&self) -> (f64, f64, usize) {
+        let n = self.thumb_stds.len();
+        if n == 0 {
+            return (0.0, 0.0, 0);
+        }
+        let t = self.thumb_stds.iter().sum::<f64>() / n as f64;
+        let i = self.index_stds.iter().sum::<f64>() / n as f64;
+        (t, i, n)
+    }
+}
+
+struct ShadowJitterSample {
+    mp_wrist: (f32, f32),
+    mp_thumb: (f32, f32),
+    mp_index: (f32, f32),
+    arg_thumb: (f32, f32),
+    arg_index: (f32, f32),
+    soft_thumb: (f32, f32),
+    soft_index: (f32, f32),
+}
+
+/// Evaluates MediaPipe Lite, HandNet argmax, and HandNet soft-argmax on the exact
+/// same 10-frame steady windows defined by shared MediaPipe wrist motion.
+#[derive(Default)]
+struct ShadowJitterTracker {
+    window: std::collections::VecDeque<ShadowJitterSample>,
+    mp_thumb_stds: Vec<f64>,
+    mp_index_stds: Vec<f64>,
+    arg_thumb_stds: Vec<f64>,
+    arg_index_stds: Vec<f64>,
+    soft_thumb_stds: Vec<f64>,
+    soft_index_stds: Vec<f64>,
+}
+
+impl ShadowJitterTracker {
+    fn break_streak(&mut self) {
+        self.window.clear();
+    }
+
+    fn push(&mut self, sample: ShadowJitterSample) {
+        self.window.push_back(sample);
+        if self.window.len() > STEADY_WINDOW_FRAMES {
+            let _ = self.window.pop_front();
+        }
+        if self.window.len() < STEADY_WINDOW_FRAMES
+            || !wrist_window_is_steady(&self.window, |s| s.mp_wrist)
+        {
+            return;
+        }
+        self.mp_thumb_stds
+            .push(window_radial_std(&self.window, |s| s.mp_thumb));
+        self.mp_index_stds
+            .push(window_radial_std(&self.window, |s| s.mp_index));
+        self.arg_thumb_stds
+            .push(window_radial_std(&self.window, |s| s.arg_thumb));
+        self.arg_index_stds
+            .push(window_radial_std(&self.window, |s| s.arg_index));
+        self.soft_thumb_stds
+            .push(window_radial_std(&self.window, |s| s.soft_thumb));
+        self.soft_index_stds
+            .push(window_radial_std(&self.window, |s| s.soft_index));
+    }
+
+    fn summary(&self) -> ShadowJitterSummary {
+        let windows = self.mp_thumb_stds.len();
+        let avg = |v: &[f64]| {
+            if v.is_empty() {
+                0.0
+            } else {
+                v.iter().sum::<f64>() / v.len() as f64
+            }
+        };
+        ShadowJitterSummary {
+            windows,
+            mp: (avg(&self.mp_thumb_stds), avg(&self.mp_index_stds)),
+            arg: (avg(&self.arg_thumb_stds), avg(&self.arg_index_stds)),
+            soft: (avg(&self.soft_thumb_stds), avg(&self.soft_index_stds)),
+        }
+    }
+}
+
+fn wrist_window_is_steady<T>(
+    window: &std::collections::VecDeque<T>,
+    get_wrist: impl Fn(&T) -> (f32, f32),
+) -> bool {
+    let mut wx_min = f32::INFINITY;
+    let mut wx_max = f32::NEG_INFINITY;
+    let mut wy_min = f32::INFINITY;
+    let mut wy_max = f32::NEG_INFINITY;
+    for s in window {
+        let (wx, wy) = get_wrist(s);
+        wx_min = wx_min.min(wx);
+        wx_max = wx_max.max(wx);
+        wy_min = wy_min.min(wy);
+        wy_max = wy_max.max(wy);
+    }
+    (wx_max - wx_min).hypot(wy_max - wy_min) < STEADY_WRIST_SPAN_PX
+}
+
+fn window_radial_std<T>(
+    window: &std::collections::VecDeque<T>,
+    get_pt: impl Fn(&T) -> (f32, f32),
+) -> f64 {
+    let n = window.len() as f64;
+    let (mut sx, mut sy) = (0.0_f64, 0.0_f64);
+    for s in window {
+        let (x, y) = get_pt(s);
+        sx += f64::from(x);
+        sy += f64::from(y);
+    }
+    let mx = sx / n;
+    let my = sy / n;
+    let mut var = 0.0_f64;
+    for s in window {
+        let (x, y) = get_pt(s);
+        let dx = f64::from(x) - mx;
+        let dy = f64::from(y) - my;
+        var += dx * dx + dy * dy;
+    }
+    (var / n).sqrt()
+}
+
+/// Live Path C shadow benchmark (no OS input injection):
+/// Runs MediaPipe Lite and `hand_net_int8.onnx` on the exact same live `HandRoi`.
+pub fn run_path_c_shadow_benchmark(
+    config: &AppConfig,
+    models_dir: &Path,
+    hand_net_model: &Path,
+    target_frames: usize,
+    intra_threads: usize,
+) -> ExitCode {
+    if target_frames == 0 {
+        eprintln!("Nothing to benchmark (target_frames = 0).");
+        return ExitCode::SUCCESS;
+    }
+    let mut vision = match VisionPipeline::load_from_dir(models_dir, config) {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("Failed to load vision models: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let mut hand_net =
+        match HandNetSession::load(vision.ort_environment(), hand_net_model, intra_threads) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!(
+                    "Failed to load HandNet model '{}': {err}",
+                    hand_net_model.display()
+                );
+                return ExitCode::from(1);
+            }
+        };
+    let mut camera = NokhwaCameraFactory.create();
+    if let Err(err) = camera.start(
+        config.camera.device_index,
+        config.camera.preferred_width,
+        config.camera.preferred_height,
+        config.camera.preferred_fps,
+    ) {
+        eprintln!("Failed to open camera: {err}");
+        return ExitCode::from(1);
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_clone = Arc::clone(&stop);
+    let _ = ctrlc::set_handler(move || stop_clone.store(true, Ordering::Release));
+
+    println!(
+        "Live Path C SHADOW benchmark: {target_frames} frames | model={} | threads={}",
+        hand_net_model.display(),
+        intra_threads.clamp(1, 16)
+    );
+    println!("Hold hand steady for ~2s to sample static fingertip jitter, then vary gestures.");
+
+    let soft_mode = SimccDecodeMode::LocalSoftArgmax {
+        radius: HAND_NET_SOFT_ARGMAX_RADIUS,
+        tau: HAND_NET_SOFT_ARGMAX_TAU,
+    };
+    let mut mp_ms = Vec::with_capacity(target_frames);
+    let mut hn_ms = Vec::with_capacity(target_frames);
+    let mut lm_delta_all = Vec::with_capacity(target_frames * HAND_NET_NUM_KEYPOINTS);
+    let mut lm_delta_tip = Vec::with_capacity(target_frames * 5);
+    let mut act_counts = [0usize; PATH_B_NUM_CLASSES];
+    let mut pres_agree = 0usize;
+    let mut hand_agree = 0usize;
+    let mut hand_compared = 0usize;
+    let mut shadow_jitter = ShadowJitterTracker::default();
+    let mut delta_mp = FrameTipDeltas::default();
+    let mut delta_arg = FrameTipDeltas::default();
+    let mut delta_soft = FrameTipDeltas::default();
+
+    let mut measured = 0usize;
+    let mut no_roi_frames = 0usize;
+    let mut last_print = Instant::now() - Duration::from_secs(1);
+    let wall_start = Instant::now();
+    let cpu_start = read_process_cpu_ticks();
+
+    while measured < target_frames && !stop.load(Ordering::Acquire) {
+        let frame = match camera.next_frame() {
+            Ok(f) => f,
+            Err(err) => {
+                eprintln!("Camera frame error: {err}");
+                std::thread::sleep(Duration::from_millis(30));
+                continue;
+            }
+        };
+        let out = match vision.process_rgb24(&frame.rgb24, frame.width, frame.height, config) {
+            Ok(o) => o,
+            Err(err) => {
+                eprintln!("Vision error: {err}");
+                continue;
+            }
+        };
+        let Some(roi) = out.roi else {
+            no_roi_frames += 1;
+            shadow_jitter.break_streak();
+            delta_mp.break_streak();
+            delta_arg.break_streak();
+            delta_soft.break_streak();
+            continue;
+        };
+
+        let t_hn = Instant::now();
+        let hn_soft = match hand_net.estimate_unmirrored(
+            &frame.rgb24,
+            frame.width,
+            frame.height,
+            &roi,
+            soft_mode,
+        ) {
+            Ok(r) => r,
+            Err(err) => {
+                eprintln!("HandNet error: {err}");
+                continue;
+            }
+        };
+        let h_ms = t_hn.elapsed().as_secs_f64() * 1000.0;
+        let hn_arg = match decode_hand_net_result(
+            hand_net.last_raw(),
+            &roi,
+            frame.width,
+            frame.height,
+            SimccDecodeMode::Argmax,
+        ) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+
+        mp_ms.push(f64::from(out.timings.landmark_ms));
+        hn_ms.push(h_ms);
+        act_counts[hn_soft.action_class] += 1;
+        measured += 1;
+
+        let mp_present = out.landmarks.is_some();
+        if mp_present == hn_soft.present {
+            pres_agree += 1;
+        }
+        let w_f = frame.width as f32;
+        let h_f = frame.height as f32;
+
+        if let Some(mp_lm) = out.landmarks.as_ref() {
+            // Undo selfie mirror for unmirrored pixel/handedness comparison with HandNet.
+            let mp_right_unmir = if config.camera.mirror_horizontal {
+                !mp_lm.is_right_hand
+            } else {
+                mp_lm.is_right_hand
+            };
+            if hn_soft.present {
+                hand_compared += 1;
+                if mp_right_unmir == hn_soft.landmarks.is_right_hand {
+                    hand_agree += 1;
+                }
+                for j in 0..HAND_NET_NUM_KEYPOINTS {
+                    let mp_x = if config.camera.mirror_horizontal {
+                        (1.0 - mp_lm.points[j].x) * w_f
+                    } else {
+                        mp_lm.points[j].x * w_f
+                    };
+                    let mp_y = mp_lm.points[j].y * h_f;
+                    let hn_x = hn_soft.landmarks.points[j].x * w_f;
+                    let hn_y = hn_soft.landmarks.points[j].y * h_f;
+                    let d = f64::from((mp_x - hn_x).hypot(mp_y - hn_y));
+                    lm_delta_all.push(d);
+                    if matches!(j, 4 | 8 | 12 | 16 | 20) {
+                        lm_delta_tip.push(d);
+                    }
+                }
+            }
+            let pt_mp = |idx: usize| {
+                let x = if config.camera.mirror_horizontal {
+                    (1.0 - mp_lm.points[idx].x) * w_f
+                } else {
+                    mp_lm.points[idx].x * w_f
+                };
+                (x, mp_lm.points[idx].y * h_f)
+            };
+            delta_mp.push(pt_mp(4), pt_mp(8));
+            if hn_soft.present {
+                let p_soft = |idx: usize| {
+                    (
+                        hn_soft.landmarks.points[idx].x * w_f,
+                        hn_soft.landmarks.points[idx].y * h_f,
+                    )
+                };
+                let p_arg = |idx: usize| {
+                    (
+                        hn_arg.landmarks.points[idx].x * w_f,
+                        hn_arg.landmarks.points[idx].y * h_f,
+                    )
+                };
+                delta_arg.push(p_arg(4), p_arg(8));
+                delta_soft.push(p_soft(4), p_soft(8));
+                shadow_jitter.push(ShadowJitterSample {
+                    mp_wrist: pt_mp(0),
+                    mp_thumb: pt_mp(4),
+                    mp_index: pt_mp(8),
+                    arg_thumb: p_arg(4),
+                    arg_index: p_arg(8),
+                    soft_thumb: p_soft(4),
+                    soft_index: p_soft(8),
+                });
+            } else {
+                shadow_jitter.break_streak();
+                delta_arg.break_streak();
+                delta_soft.break_streak();
+            }
+        } else {
+            shadow_jitter.break_streak();
+            delta_mp.break_streak();
+            if hn_soft.present {
+                let p_soft = |idx: usize| {
+                    (
+                        hn_soft.landmarks.points[idx].x * w_f,
+                        hn_soft.landmarks.points[idx].y * h_f,
+                    )
+                };
+                let p_arg = |idx: usize| {
+                    (
+                        hn_arg.landmarks.points[idx].x * w_f,
+                        hn_arg.landmarks.points[idx].y * h_f,
+                    )
+                };
+                delta_arg.push(p_arg(4), p_arg(8));
+                delta_soft.push(p_soft(4), p_soft(8));
+            } else {
+                delta_arg.break_streak();
+                delta_soft.break_streak();
+            }
+        }
+
+        if last_print.elapsed() >= Duration::from_millis(150) || measured == target_frames {
+            last_print = Instant::now();
+            println!(
+                "[{measured:>3}/{target_frames}] p={:.2} ({}) hand={} | act={:<12}({:>4.0}%) | mp={:>5.2}ms hn={h_ms:>4.2}ms",
+                hn_soft.presence_prob,
+                if hn_soft.present { "H" } else { "-" },
+                if hn_soft.landmarks.is_right_hand {
+                    "R"
+                } else {
+                    "L"
+                },
+                PATH_B_CLASS_NAMES[hn_soft.action_class],
+                hn_soft.action_conf * 100.0,
+                out.timings.landmark_ms,
+            );
+        }
+    }
+
+    let wall_secs = wall_start.elapsed().as_secs_f64();
+    let cpu_end = read_process_cpu_ticks();
+    camera.stop();
+    if measured == 0 {
+        eprintln!("No frames with a detected HandRoi were measured.");
+        return ExitCode::from(1);
+    }
+
+    let (mp_mean, mp_p95) = mean_and_p95(&mut mp_ms);
+    let (hn_mean, hn_p95) = mean_and_p95(&mut hn_ms);
+    let (da_mean, da_p95) = mean_and_p95(&mut lm_delta_all);
+    let (dt_mean, dt_p95) = mean_and_p95(&mut lm_delta_tip);
+    let sj = shadow_jitter.summary();
+    let (win_n, (jm_t, jm_i), (ja_t, ja_i), (js_t, js_i)) = (sj.windows, sj.mp, sj.arg, sj.soft);
+    let ((dm_tm, dm_tp), (dm_im, dm_ip), dm_n) = delta_mp.summary();
+    let ((da_tm, da_tp), (da_im, da_ip), da_n) = delta_arg.summary();
+    let ((ds_tm, ds_tp), (ds_im, ds_ip), ds_n) = delta_soft.summary();
+
+    println!("\n=== Live Path C SHADOW Benchmark Summary ===");
+    println!(
+        "Frames: {measured}/{target_frames} (no-ROI skipped: {no_roi_frames}) | Wall: {wall_secs:.2}s"
+    );
+    println!("MediaPipe Lite ms:  mean={mp_mean:.2}  p95={mp_p95:.2}");
+    println!("HandNet INT8 ms:    mean={hn_mean:.2}  p95={hn_p95:.2} (includes 192 NCHW warp)");
+    println!(
+        "Presence agree:     {pres_agree}/{measured} ({:.1}%)",
+        pres_agree as f64 / measured as f64 * 100.0
+    );
+    println!(
+        "Handedness agree:   {hand_agree}/{hand_compared} ({:.1}%)",
+        hand_agree as f64 / hand_compared.max(1) as f64 * 100.0
+    );
+    println!(
+        "Landmark delta px:  all mean={da_mean:.2} p95={da_p95:.2} | tips mean={dt_mean:.2} p95={dt_p95:.2}"
+    );
+    println!(
+        "Static fingertip jitter (shared MP wrist span < {STEADY_WRIST_SPAN_PX:.1} px over {STEADY_WINDOW_FRAMES} frames, windows={win_n}):"
+    );
+    println!("  MediaPipe Lite:      thumb={jm_t:.2}px index={jm_i:.2}px");
+    println!("  HandNet raw argmax:  thumb={ja_t:.2}px index={ja_i:.2}px");
+    println!("  HandNet soft-argmax: thumb={js_t:.2}px index={js_i:.2}px");
+    println!("Frame-to-frame tip delta (med/p95 px, all contiguous tracked frames):");
+    println!(
+        "  MediaPipe Lite (n={dm_n}):      thumb={dm_tm:.2}/{dm_tp:.2}px index={dm_im:.2}/{dm_ip:.2}px"
+    );
+    println!(
+        "  HandNet raw argmax (n={da_n}):  thumb={da_tm:.2}/{da_tp:.2}px index={da_im:.2}/{da_ip:.2}px"
+    );
+    println!(
+        "  HandNet soft-argmax (n={ds_n}): thumb={ds_tm:.2}/{ds_tp:.2}px index={ds_im:.2}/{ds_ip:.2}px"
+    );
+    print_action_distribution(&act_counts);
+    print_cpu_usage(cpu_start, cpu_end, wall_secs);
+    ExitCode::SUCCESS
+}
+
+/// Live Path C closed-loop benchmark (no OS input injection):
+/// Drives Stage-2 and next-frame `HandRoi` updates exclusively from `hand_net_int8.onnx`,
+/// falling back to Stage-1 palm detector only when `presence_prob < 0.5` for 3 frames.
+pub fn run_path_c_closed_loop_benchmark(
+    config: &AppConfig,
+    models_dir: &Path,
+    hand_net_model: &Path,
+    target_frames: usize,
+    intra_threads: usize,
+) -> ExitCode {
+    if target_frames == 0 {
+        eprintln!("Nothing to benchmark (target_frames = 0).");
+        return ExitCode::SUCCESS;
+    }
+    let mut vision = match VisionPipeline::load_from_dir(models_dir, config) {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("Failed to load vision models: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let mut hand_net =
+        match HandNetSession::load(vision.ort_environment(), hand_net_model, intra_threads) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!(
+                    "Failed to load HandNet model '{}': {err}",
+                    hand_net_model.display()
+                );
+                return ExitCode::from(1);
+            }
+        };
+    let mut camera = NokhwaCameraFactory.create();
+    if let Err(err) = camera.start(
+        config.camera.device_index,
+        config.camera.preferred_width,
+        config.camera.preferred_height,
+        config.camera.preferred_fps,
+    ) {
+        eprintln!("Failed to open camera: {err}");
+        return ExitCode::from(1);
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_clone = Arc::clone(&stop);
+    let _ = ctrlc::set_handler(move || stop_clone.store(true, Ordering::Release));
+
+    println!(
+        "Live Path C CLOSED-LOOP benchmark: {target_frames} frames | model={} | threads={}",
+        hand_net_model.display(),
+        intra_threads.clamp(1, 16)
+    );
+
+    let soft_mode = SimccDecodeMode::LocalSoftArgmax {
+        radius: HAND_NET_SOFT_ARGMAX_RADIUS,
+        tau: HAND_NET_SOFT_ARGMAX_TAU,
+    };
+    let mut prev_roi: Option<HandRoi> = None;
+    let mut loss_streak = 0u32;
+    let mut redetects = 0usize;
+    let mut tracked_frames = 0usize;
+    let mut total_ms = Vec::with_capacity(target_frames);
+    let mut palm_ms_vec = Vec::new();
+    let mut hn_ms_vec = Vec::with_capacity(target_frames);
+    let mut act_counts = [0usize; PATH_B_NUM_CLASSES];
+    let mut jitter = JitterTracker::default();
+    let mut tip_deltas = FrameTipDeltas::default();
+    let mut last_print = Instant::now() - Duration::from_secs(1);
+
+    let wall_start = Instant::now();
+    let cpu_start = read_process_cpu_ticks();
+    let mut processed = 0usize;
+
+    while processed < target_frames && !stop.load(Ordering::Acquire) {
+        let frame = match camera.next_frame() {
+            Ok(f) => f,
+            Err(err) => {
+                eprintln!("Camera frame error: {err}");
+                std::thread::sleep(Duration::from_millis(30));
+                continue;
+            }
+        };
+        let t_tot = Instant::now();
+        let (roi, was_search) = if let Some(r) = prev_roi {
+            (r, false)
+        } else {
+            let (det_roi, p_ms) = match vision.detect_palm_roi_filtered(
+                &frame.rgb24,
+                frame.width,
+                frame.height,
+                config.camera.crowd_filter,
+            ) {
+                Ok(v) => v,
+                Err(err) => {
+                    eprintln!("Palm detect error: {err}");
+                    continue;
+                }
+            };
+            palm_ms_vec.push(f64::from(p_ms));
+            redetects += 1;
+            let Some(r) = det_roi else {
+                processed += 1;
+                total_ms.push(t_tot.elapsed().as_secs_f64() * 1000.0);
+                continue;
+            };
+            (r, true)
+        };
+
+        let t_hn = Instant::now();
+        let res = match hand_net.estimate_unmirrored(
+            &frame.rgb24,
+            frame.width,
+            frame.height,
+            &roi,
+            soft_mode,
+        ) {
+            Ok(r) => r,
+            Err(err) => {
+                eprintln!("HandNet error: {err}");
+                continue;
+            }
+        };
+        let h_ms = t_hn.elapsed().as_secs_f64() * 1000.0;
+        let tot = t_tot.elapsed().as_secs_f64() * 1000.0;
+        hn_ms_vec.push(h_ms);
+        total_ms.push(tot);
+        processed += 1;
+
+        if res.present {
+            loss_streak = 0;
+            tracked_frames += 1;
+            act_counts[res.action_class] += 1;
+            prev_roi = Some(HandRoi::from_landmarks_stabilized(
+                &res.landmarks.points,
+                frame.width,
+                frame.height,
+                prev_roi,
+            ));
+            let w_f = frame.width as f32;
+            let h_f = frame.height as f32;
+            let pt = |i: usize| {
+                (
+                    res.landmarks.points[i].x * w_f,
+                    res.landmarks.points[i].y * h_f,
+                )
+            };
+            jitter.push(pt(0), pt(4), pt(8));
+            tip_deltas.push(pt(4), pt(8));
+        } else {
+            jitter.break_streak();
+            tip_deltas.break_streak();
+            loss_streak = loss_streak.saturating_add(1);
+            if loss_streak >= 3 || was_search {
+                prev_roi = None;
+                loss_streak = 0;
+            }
+        }
+
+        if last_print.elapsed() >= Duration::from_millis(150) || processed == target_frames {
+            last_print = Instant::now();
+            println!(
+                "[{processed:>3}/{target_frames}] {} p={:.2} act={:<12}({:>4.0}%) | hn={h_ms:>4.2}ms tot={tot:>5.2}ms",
+                if res.present { "TRACK" } else { "LOSS " },
+                res.presence_prob,
+                PATH_B_CLASS_NAMES[res.action_class],
+                res.action_conf * 100.0,
+            );
+        }
+    }
+
+    let wall_secs = wall_start.elapsed().as_secs_f64();
+    let cpu_end = read_process_cpu_ticks();
+    camera.stop();
+    if processed == 0 {
+        eprintln!("No frames processed.");
+        return ExitCode::from(1);
+    }
+
+    let (tot_mean, tot_p95) = mean_and_p95(&mut total_ms);
+    let (hn_mean, hn_p95) = mean_and_p95(&mut hn_ms_vec);
+    let (p_mean, p_p95) = mean_and_p95(&mut palm_ms_vec);
+    let (jt, ji, jn) = jitter.summary();
+    let ((dt_tm, dt_tp), (dt_im, dt_ip), dt_n) = tip_deltas.summary();
+
+    println!("\n=== Live Path C CLOSED-LOOP Benchmark Summary ===");
+    println!(
+        "Frames: {processed}/{target_frames} | Tracked: {tracked_frames} ({:.1}%) | Palm searches: {redetects} | Wall: {wall_secs:.2}s",
+        tracked_frames as f64 / processed as f64 * 100.0
+    );
+    println!("Stage-1 palm ms:    mean={p_mean:.2}  p95={p_p95:.2}");
+    println!("HandNet INT8 ms:    mean={hn_mean:.2}  p95={hn_p95:.2}");
+    println!(
+        "End-to-end ms:      mean={tot_mean:.2}  p95={tot_p95:.2} -> target <= 12.0 ms: {}",
+        if tot_mean <= 12.0 {
+            "PASS"
+        } else {
+            "ABOVE TARGET"
+        }
+    );
+    println!(
+        "Static jitter px:   thumb={jt:.2}px index={ji:.2}px (windows={jn}, wrist span < {STEADY_WRIST_SPAN_PX:.1} px / {STEADY_WINDOW_FRAMES} frames)"
+    );
+    println!(
+        "Tip delta med/p95:  thumb={dt_tm:.2}/{dt_tp:.2}px index={dt_im:.2}/{dt_ip:.2}px (n={dt_n})"
+    );
+    print_action_distribution(&act_counts);
+    print_cpu_usage(cpu_start, cpu_end, wall_secs);
+    ExitCode::SUCCESS
+}
+
+fn print_action_distribution(counts: &[usize; PATH_B_NUM_CLASSES]) {
+    let total: usize = counts.iter().sum();
+    if total == 0 {
+        return;
+    }
+    print!("Action dist:        ");
+    for (idx, &c) in counts.iter().enumerate() {
+        if c > 0 {
+            print!(
+                "{}={} ({:.0}%) ",
+                PATH_B_CLASS_NAMES[idx],
+                c,
+                c as f64 / total as f64 * 100.0
+            );
+        }
+    }
+    println!();
+}
+
+fn print_cpu_usage(cpu_start: Option<u64>, cpu_end: Option<u64>, wall_secs: f64) {
+    if let (Some(t0), Some(t1)) = (cpu_start, cpu_end) {
+        let cpu_secs = (t1.saturating_sub(t0) as f64) / 100.0;
+        let single_core_pct = (cpu_secs / wall_secs.max(1e-6)) * 100.0;
+        let n_cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let system_pct = single_core_pct / n_cores as f64;
+        println!(
+            "Process CPU:        {single_core_pct:.1}% (1-core) | {system_pct:.2}% (of {n_cores} cores) -> target <= 8%: {}",
+            if system_pct <= 8.0 {
+                "PASS"
+            } else {
+                "ABOVE TARGET"
+            }
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]

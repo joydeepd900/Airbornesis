@@ -37,6 +37,14 @@ struct CliOptions {
     path_b_model: Option<PathBuf>,
     #[cfg(feature = "dev-capture")]
     path_b_threads: usize,
+    #[cfg(feature = "dev-capture")]
+    bench_path_c_mode: Option<String>,
+    #[cfg(feature = "dev-capture")]
+    bench_path_c_frames: usize,
+    #[cfg(feature = "dev-capture")]
+    path_c_model: Option<PathBuf>,
+    #[cfg(feature = "dev-capture")]
+    path_c_threads: usize,
 }
 
 fn parse_cli() -> CliOptions {
@@ -58,6 +66,14 @@ fn parse_cli() -> CliOptions {
         path_b_model: None,
         #[cfg(feature = "dev-capture")]
         path_b_threads: dev_capture::DEFAULT_PATH_B_THREADS,
+        #[cfg(feature = "dev-capture")]
+        bench_path_c_mode: None,
+        #[cfg(feature = "dev-capture")]
+        bench_path_c_frames: dev_capture::DEFAULT_BENCH_FRAMES,
+        #[cfg(feature = "dev-capture")]
+        path_c_model: None,
+        #[cfg(feature = "dev-capture")]
+        path_c_threads: dev_capture::DEFAULT_PATH_C_THREADS,
     };
     let mut args = std::env::args().skip(1).peekable();
     while let Some(arg) = args.next() {
@@ -109,6 +125,25 @@ fn parse_cli() -> CliOptions {
             "--path-b-threads" => {
                 if let Some(n) = args.next().and_then(|s| s.parse::<usize>().ok()) {
                     opts.path_b_threads = n;
+                }
+            }
+            #[cfg(feature = "dev-capture")]
+            "--dev-bench-path-c" => {
+                let mode = args.next().unwrap_or_else(|| "shadow".to_string());
+                opts.bench_path_c_mode = Some(mode);
+                if let Some(n) = args.peek().and_then(|s| s.parse::<usize>().ok()) {
+                    let _ = args.next();
+                    opts.bench_path_c_frames = n;
+                }
+            }
+            #[cfg(feature = "dev-capture")]
+            "--path-c-model" => {
+                opts.path_c_model = args.next().map(PathBuf::from);
+            }
+            #[cfg(feature = "dev-capture")]
+            "--path-c-threads" => {
+                if let Some(n) = args.next().and_then(|s| s.parse::<usize>().ok()) {
+                    opts.path_c_threads = n;
                 }
             }
             _ => {}
@@ -166,6 +201,9 @@ fn main() -> ExitCode {
                --dev-bench-path-b [frames]        Live shadow benchmark of Stage-1 + 192x192 NCHW + Path B INT8 (default 300)\n\
                --path-b-model <path>              Override Path B ONNX path\n\
                --path-b-threads <n>               ORT intra-op threads for Path B bench (default 2)\n\
+               --dev-bench-path-c <mode> [frames] Live A/B benchmark: mode=shadow|closed-loop (default 300)\n\
+               --path-c-model <path>              Override HandNet ONNX path\n\
+               --path-c-threads <n>               ORT intra-op threads for Path C bench (default 2)\n\
                --output-dir <path>                Override output root (default: ../airbornesis-ml/storage/raw_crops)"
         );
         #[cfg(not(feature = "dev-capture"))]
@@ -217,6 +255,33 @@ fn main() -> ExitCode {
                 frames,
                 opts.path_b_threads,
             );
+        }
+        if let Some(mode) = opts.bench_path_c_mode {
+            let model_path = opts
+                .path_c_model
+                .unwrap_or_else(|| PathBuf::from(dev_capture::DEFAULT_PATH_C_MODEL));
+            return match mode.as_str() {
+                "shadow" => dev_capture::run_path_c_shadow_benchmark(
+                    &config,
+                    &models_dir,
+                    &model_path,
+                    opts.bench_path_c_frames,
+                    opts.path_c_threads,
+                ),
+                "closed-loop" => dev_capture::run_path_c_closed_loop_benchmark(
+                    &config,
+                    &models_dir,
+                    &model_path,
+                    opts.bench_path_c_frames,
+                    opts.path_c_threads,
+                ),
+                other => {
+                    eprintln!(
+                        "Invalid --dev-bench-path-c mode '{other}'; expected 'shadow' or 'closed-loop'."
+                    );
+                    ExitCode::from(1)
+                }
+            };
         }
     }
 
