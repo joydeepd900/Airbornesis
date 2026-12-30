@@ -4,6 +4,8 @@
     windows_subsystem = "windows"
 )]
 
+#[cfg(feature = "dev-capture")]
+mod dev_capture;
 mod doctor;
 mod runtime;
 
@@ -23,6 +25,18 @@ struct CliOptions {
     config_path: Option<PathBuf>,
     models_dir: Option<PathBuf>,
     show_help: bool,
+    #[cfg(feature = "dev-capture")]
+    capture_parity: Option<usize>,
+    #[cfg(feature = "dev-capture")]
+    capture_session: Option<String>,
+    #[cfg(feature = "dev-capture")]
+    output_dir: Option<PathBuf>,
+    #[cfg(feature = "dev-capture")]
+    bench_path_b_frames: Option<usize>,
+    #[cfg(feature = "dev-capture")]
+    path_b_model: Option<PathBuf>,
+    #[cfg(feature = "dev-capture")]
+    path_b_threads: usize,
 }
 
 fn parse_cli() -> CliOptions {
@@ -32,8 +46,20 @@ fn parse_cli() -> CliOptions {
         config_path: None,
         models_dir: None,
         show_help: false,
+        #[cfg(feature = "dev-capture")]
+        capture_parity: None,
+        #[cfg(feature = "dev-capture")]
+        capture_session: None,
+        #[cfg(feature = "dev-capture")]
+        output_dir: None,
+        #[cfg(feature = "dev-capture")]
+        bench_path_b_frames: None,
+        #[cfg(feature = "dev-capture")]
+        path_b_model: None,
+        #[cfg(feature = "dev-capture")]
+        path_b_threads: dev_capture::DEFAULT_PATH_B_THREADS,
     };
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).peekable();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--headless" => opts.headless = true,
@@ -44,6 +70,46 @@ fn parse_cli() -> CliOptions {
             }
             "--models-dir" => {
                 opts.models_dir = args.next().map(PathBuf::from);
+            }
+            #[cfg(feature = "dev-capture")]
+            "--dev-capture-parity" => {
+                let count = match args.peek().and_then(|s| s.parse::<usize>().ok()) {
+                    Some(n) => {
+                        let _ = args.next();
+                        n
+                    }
+                    None => dev_capture::DEFAULT_PARITY_COUNT,
+                };
+                opts.capture_parity = Some(count);
+            }
+            #[cfg(feature = "dev-capture")]
+            "--dev-capture-session" => {
+                opts.capture_session = args.next();
+            }
+            #[cfg(feature = "dev-capture")]
+            "--output-dir" => {
+                opts.output_dir = args.next().map(PathBuf::from);
+            }
+            #[cfg(feature = "dev-capture")]
+            "--dev-bench-path-b" => {
+                let frames = match args.peek().and_then(|s| s.parse::<usize>().ok()) {
+                    Some(n) => {
+                        let _ = args.next();
+                        n
+                    }
+                    None => dev_capture::DEFAULT_BENCH_FRAMES,
+                };
+                opts.bench_path_b_frames = Some(frames);
+            }
+            #[cfg(feature = "dev-capture")]
+            "--path-b-model" => {
+                opts.path_b_model = args.next().map(PathBuf::from);
+            }
+            #[cfg(feature = "dev-capture")]
+            "--path-b-threads" => {
+                if let Some(n) = args.next().and_then(|s| s.parse::<usize>().ok()) {
+                    opts.path_b_threads = n;
+                }
             }
             _ => {}
         }
@@ -89,6 +155,20 @@ fn main() -> ExitCode {
         airbornesis_platform::attach_parent_console_if_needed();
     }
     if opts.show_help {
+        #[cfg(feature = "dev-capture")]
+        println!(
+            "Airbornesis — spatial hand-pointer & gesture controller\n\
+             Usage: Airbornesis [--doctor] [--headless] [--config <path>] [--models-dir <dir>]\n\
+             \n\
+             Dev Capture (--features dev-capture):\n\
+               --dev-capture-parity [count]       Dump raw PNG + HandRoi JSON + 224x224x3 NHWC f32 .bin (default 20)\n\
+               --dev-capture-session <session_id> Open egui crop recorder (192x192 PNGs + labels.jsonl)\n\
+               --dev-bench-path-b [frames]        Live shadow benchmark of Stage-1 + 192x192 NCHW + Path B INT8 (default 300)\n\
+               --path-b-model <path>              Override Path B ONNX path\n\
+               --path-b-threads <n>               ORT intra-op threads for Path B bench (default 2)\n\
+               --output-dir <path>                Override output root (default: ../airbornesis-ml/storage/raw_crops)"
+        );
+        #[cfg(not(feature = "dev-capture"))]
         println!(
             "Airbornesis — spatial hand-pointer & gesture controller\n\
              Usage: Airbornesis [--doctor] [--headless] [--config <path>] [--models-dir <dir>]"
@@ -108,6 +188,37 @@ fn main() -> ExitCode {
             AppConfig::default()
         }
     };
+
+    #[cfg(feature = "dev-capture")]
+    {
+        let output_root = opts
+            .output_dir
+            .unwrap_or_else(|| PathBuf::from(dev_capture::DEFAULT_OUTPUT_ROOT));
+        if let Some(count) = opts.capture_parity {
+            let parity_dir = output_root.join("parity_fixtures");
+            return dev_capture::run_parity_capture(&config, &models_dir, count, &parity_dir);
+        }
+        if let Some(session_id) = opts.capture_session {
+            return dev_capture::run_session_capture(
+                &config,
+                &models_dir,
+                &session_id,
+                &output_root,
+            );
+        }
+        if let Some(frames) = opts.bench_path_b_frames {
+            let model_path = opts
+                .path_b_model
+                .unwrap_or_else(|| PathBuf::from(dev_capture::DEFAULT_PATH_B_MODEL));
+            return dev_capture::run_path_b_benchmark(
+                &config,
+                &models_dir,
+                &model_path,
+                frames,
+                opts.path_b_threads,
+            );
+        }
+    }
 
     let deps = RuntimeDeps::production(models_dir);
     let mut rt = match ControllerRuntime::start(config_path.clone(), config.clone(), deps) {

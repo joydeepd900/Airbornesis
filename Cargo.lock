@@ -149,6 +149,8 @@ dependencies = [
  "airbornesis-vision",
  "ctrlc",
  "directories",
+ "eframe",
+ "png",
 ]
 
 [[package]]

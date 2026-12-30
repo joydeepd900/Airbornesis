@@ -211,6 +211,12 @@ impl VisionPipeline {
         &self.active_provider_name
     }
 
+    #[cfg(feature = "dev-capture")]
+    #[must_use]
+    pub fn ort_environment(&self) -> &Environment {
+        &self._env
+    }
+
     pub fn reset_tracking(&mut self) {
         self.mode = TrackingMode::Searching;
         self.prev_roi = None;
