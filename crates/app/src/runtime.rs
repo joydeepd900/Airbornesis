@@ -14,7 +14,9 @@ use airbornesis_platform::{
     NokhwaCameraFactory, PlatformError, UinputHealth, check_uinput_health, create_input_injector,
     dispatch_actions_with_workspace_shortcut, enumerate_cameras, read_touchpad_swipe_setting,
 };
-use airbornesis_vision::{VisionError, VisionOutput, VisionPipeline, available_providers};
+use airbornesis_vision::{
+    VisionEnvironment, VisionError, VisionOutput, VisionPipeline, available_providers,
+};
 
 const MAX_LATENCY_HISTORY: usize = 60;
 const MAX_ACTION_LOG: usize = 8;
@@ -48,13 +50,14 @@ pub struct OnnxVisionProcessor {
 }
 
 impl OnnxVisionProcessor {
-    pub fn load_from_dir(
+    pub fn load_from_dir_with_env(
+        env: &VisionEnvironment,
         models_dir: &std::path::Path,
         config: &AppConfig,
     ) -> Result<Self, VisionError> {
         Ok(Self {
             models_dir: models_dir.to_path_buf(),
-            inner: VisionPipeline::load_from_dir(models_dir, config)?,
+            inner: VisionPipeline::load_from_dir_with_env(env, models_dir, config)?,
         })
     }
 }
@@ -122,10 +125,22 @@ pub struct RuntimeDeps {
 impl RuntimeDeps {
     #[must_use]
     pub fn production(models_dir: PathBuf) -> Self {
+        let env_slot: Mutex<Option<VisionEnvironment>> = Mutex::new(None);
         Self {
             camera_factory: Box::new(NokhwaCameraFactory),
             vision_loader: Box::new(move |cfg| {
-                let proc = OnnxVisionProcessor::load_from_dir(&models_dir, cfg)?;
+                VisionPipeline::validate_dir_models_exist(&models_dir, cfg)?;
+                let env = {
+                    let mut guard = env_slot.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(existing) = guard.as_ref() {
+                        existing.clone()
+                    } else {
+                        let created = VisionEnvironment::init()?;
+                        *guard = Some(created.clone());
+                        created
+                    }
+                };
+                let proc = OnnxVisionProcessor::load_from_dir_with_env(&env, &models_dir, cfg)?;
                 Ok(Box::new(proc))
             }),
             injector_factory: Box::new(create_input_injector),
@@ -192,6 +207,14 @@ impl ControllerRuntime {
                 None
             }
         };
+        let profile_matches_backend = initial_personal_profile
+            .as_ref()
+            .is_some_and(|p| p.model_backend == initial_config.compute.landmark_backend);
+        let initial_profile_accuracy = if profile_matches_backend {
+            initial_personal_profile.as_ref().map(|p| p.train_accuracy)
+        } else {
+            None
+        };
         let initial_touchpad_sync = (deps.touchpad_sync_reader)();
         let initial_telemetry = TelemetrySnapshot {
             status: if initial_config.general.start_paused {
@@ -208,8 +231,8 @@ impl ControllerRuntime {
             uinput_status,
             touchpad_sync: initial_touchpad_sync.clone(),
             paused: initial_config.general.start_paused,
-            personal_click_calibrated: initial_personal_profile.is_some(),
-            personal_click_accuracy: initial_personal_profile.as_ref().map(|p| p.train_accuracy),
+            personal_click_calibrated: profile_matches_backend,
+            personal_click_accuracy: initial_profile_accuracy,
             ..TelemetrySnapshot::default()
         };
 
@@ -868,6 +891,16 @@ fn run_worker_loop(args: WorkerArgs) {
                     }
                     let effective = effective_core_config(&next_cfg, &state.touchpad_sync);
                     state.core.update_config(effective);
+                    let prof_active = state.core.personal_profile_matches_backend();
+                    let prof_acc = if prof_active {
+                        state.core.personal_profile().map(|p| p.train_accuracy)
+                    } else {
+                        None
+                    };
+                    state.bridge.update_telemetry(|t| {
+                        t.personal_click_calibrated = prof_active;
+                        t.personal_click_accuracy = prof_acc;
+                    });
 
                     if cam_changed {
                         *state.cam_params.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -919,9 +952,13 @@ fn run_worker_loop(args: WorkerArgs) {
                     }
                 }
                 ControlCommand::ApplyPersonalProfile(next_profile) => {
-                    let accuracy = next_profile.as_ref().map(|p| p.train_accuracy);
-                    let calibrated = next_profile.is_some();
                     state.core.set_personal_profile(next_profile.map(|p| *p));
+                    let calibrated = state.core.personal_profile_matches_backend();
+                    let accuracy = if calibrated {
+                        state.core.personal_profile().map(|p| p.train_accuracy)
+                    } else {
+                        None
+                    };
                     state.bridge.update_telemetry(|t| {
                         t.personal_click_calibrated = calibrated;
                         t.personal_click_accuracy = accuracy;
@@ -1031,7 +1068,10 @@ fn run_worker_loop(args: WorkerArgs) {
                 }
             };
 
-        let batch = state.core.update(vis_out.landmarks.as_ref(), dt);
+        let batch =
+            state
+                .core
+                .update_with_action(vis_out.landmarks.as_ref(), vis_out.action_hint, dt);
         let next_state = state.core.state();
         let display_landmarks = if vis_out.landmarks.is_some() {
             state.core.latest_landmarks().copied().or(vis_out.landmarks)
@@ -1197,7 +1237,10 @@ fn apply_vision_error(
     pause_wake: &(Mutex<()>, Condvar),
     err: VisionError,
 ) {
-    let is_missing = matches!(err, VisionError::ModelsMissing { .. });
+    let is_missing = matches!(
+        err,
+        VisionError::ModelsMissing { .. } | VisionError::HandNetModelMissing { .. }
+    );
     vision_blocked.store(true, Ordering::Release);
     pause_flag.store(true, Ordering::Release);
     mailbox.close();
@@ -1434,6 +1477,7 @@ mod tests {
             let x = 0.35 + (self.step as f32 * 0.005).min(0.30);
             Ok(VisionOutput {
                 landmarks: Some(make_open_hand(x)),
+                action_hint: None,
                 roi: None,
                 timings: VisionTimings::default(),
             })

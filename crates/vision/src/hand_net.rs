@@ -1,6 +1,4 @@
-//! Dev-only Path C (`Airbornesis-HandNet`) multi-task ONNX runner.
-//!
-//! Strictly gated behind `--features dev-capture`. Never used in release runtime.
+//! Production & dev-bench Path C (`Airbornesis-HandNet`) multi-task ONNX runner.
 //!
 //! Contract (verified in Block C4 Step 1-2):
 //! - Input:  `input` `[1, 3, 192, 192]` `f32` `NCHW` RGB in `[0.0, 1.0]`
@@ -10,20 +8,23 @@
 //!   2. `rel_z`         `[1, 21]`      `f32` (wrist-subtracted WiLoR meters)
 //!   3. `presence`      `[1, 1]`       `f32` (raw logit; gate strictly on sigmoid >= 0.5)
 //!   4. `handedness`    `[1, 1]`       `f32` (raw logit; matches MediaPipe polarity directly)
-//!   5. `action_logits` `[1, 10]`      `f32` (ordered `PATH_B_CLASS_NAMES`; never overrides presence)
+//!   5. `action_logits` `[1, 10]`      `f32` (ordered `CLASS_NAMES`; never overrides presence)
 
 use std::path::Path;
 
-use airbornesis_core::{HandLandmarks, Vec3};
+use airbornesis_core::{ACTION_HEAD_NUM_CLASSES, ComputeConfig, HandLandmarks, Vec3};
 use ort::environment::Environment;
 use ort::session::Session;
 use ort::session::builder::GraphOptimizationLevel;
 use ort::value::{TensorElementType, TensorRef, ValueType};
 
 use crate::error::VisionError;
-use crate::path_b::{ACTION_INPUT_SIZE, ACTION_TENSOR_LEN, PATH_B_NUM_CLASSES, softmax_top1};
 use crate::preprocess::{HandRoi, warp_roi_rgb24_nchw_f32};
+use crate::session::{ModelSource, build_session_with_ep};
 
+pub const HAND_NET_INPUT_SIZE: usize = 192;
+pub const HAND_NET_TENSOR_LEN: usize = 3 * HAND_NET_INPUT_SIZE * HAND_NET_INPUT_SIZE;
+pub const HAND_NET_NUM_CLASSES: usize = ACTION_HEAD_NUM_CLASSES;
 pub const HAND_NET_NUM_KEYPOINTS: usize = 21;
 pub const HAND_NET_SIMCC_BINS: usize = 384;
 pub const HAND_NET_SIMCC_LEN: usize = HAND_NET_NUM_KEYPOINTS * HAND_NET_SIMCC_BINS;
@@ -63,7 +64,7 @@ pub struct HandNetRawOutput {
     pub rel_z: [f32; HAND_NET_NUM_KEYPOINTS],
     pub presence_logit: f32,
     pub handedness_logit: f32,
-    pub action_logits: [f32; PATH_B_NUM_CLASSES],
+    pub action_logits: [f32; HAND_NET_NUM_CLASSES],
 }
 
 impl Default for HandNetRawOutput {
@@ -74,7 +75,7 @@ impl Default for HandNetRawOutput {
             rel_z: [0.0_f32; HAND_NET_NUM_KEYPOINTS],
             presence_logit: 0.0,
             handedness_logit: 0.0,
-            action_logits: [0.0_f32; PATH_B_NUM_CLASSES],
+            action_logits: [0.0_f32; HAND_NET_NUM_CLASSES],
         }
     }
 }
@@ -86,15 +87,17 @@ pub struct HandNetResult {
     pub presence_prob: f32,
     pub present: bool,
     pub handedness_prob: f32,
+    pub action_probs: [f32; HAND_NET_NUM_CLASSES],
     pub action_class: usize,
     pub action_conf: f32,
 }
 
-/// CPU-EP runner for static `[1, 3, 192, 192]` multi-task `Airbornesis-HandNet` ONNX models.
+/// Runner for static `[1, 3, 192, 192]` multi-task `Airbornesis-HandNet` ONNX models.
 pub struct HandNetSession {
     session: Session,
     input_buf: Vec<f32>,
     raw_buf: HandNetRawOutput,
+    active_provider: String,
 }
 
 impl HandNetSession {
@@ -119,9 +122,30 @@ impl HandNetSession {
         validate_hand_net_io(&session)?;
         Ok(Self {
             session,
-            input_buf: vec![0.0_f32; ACTION_TENSOR_LEN],
+            input_buf: vec![0.0_f32; HAND_NET_TENSOR_LEN],
             raw_buf: HandNetRawOutput::default(),
+            active_provider: "CPU".to_string(),
         })
+    }
+
+    pub(crate) fn load_from_source(
+        env: &Environment,
+        source: ModelSource<'_>,
+        compute: &ComputeConfig,
+    ) -> Result<Self, VisionError> {
+        let (session, active_provider) = build_session_with_ep(env, source, compute)?;
+        validate_hand_net_io(&session)?;
+        Ok(Self {
+            session,
+            input_buf: vec![0.0_f32; HAND_NET_TENSOR_LEN],
+            raw_buf: HandNetRawOutput::default(),
+            active_provider,
+        })
+    }
+
+    #[must_use]
+    pub fn active_provider(&self) -> &str {
+        &self.active_provider
     }
 
     pub fn run_nchw_raw(
@@ -129,9 +153,9 @@ impl HandNetSession {
         input: &[f32],
         out: &mut HandNetRawOutput,
     ) -> Result<(), VisionError> {
-        if input.len() != ACTION_TENSOR_LEN {
+        if input.len() != HAND_NET_TENSOR_LEN {
             return Err(VisionError::ShapeMismatch {
-                expected: format!("{ACTION_TENSOR_LEN} floats ([1, 3, 192, 192] NCHW)"),
+                expected: format!("{HAND_NET_TENSOR_LEN} floats ([1, 3, 192, 192] NCHW)"),
                 actual: format!("{} floats", input.len()),
             });
         }
@@ -143,7 +167,7 @@ impl HandNetSession {
         }
 
         let input_tensor = TensorRef::from_array_view((
-            [1usize, 3usize, ACTION_INPUT_SIZE, ACTION_INPUT_SIZE],
+            [1usize, 3usize, HAND_NET_INPUT_SIZE, HAND_NET_INPUT_SIZE],
             input,
         ))?;
         let outputs = self.session.run(ort::inputs![input_tensor])?;
@@ -160,7 +184,7 @@ impl HandNetSession {
             || rz.len() < HAND_NET_NUM_KEYPOINTS
             || pres.is_empty()
             || hand.is_empty()
-            || act.len() < PATH_B_NUM_CLASSES
+            || act.len() < HAND_NET_NUM_CLASSES
         {
             return Err(VisionError::InvalidModelIo {
                 model: "hand_net",
@@ -174,7 +198,7 @@ impl HandNetSession {
         out.presence_logit = pres[0];
         out.handedness_logit = hand[0];
         out.action_logits
-            .copy_from_slice(&act[..PATH_B_NUM_CLASSES]);
+            .copy_from_slice(&act[..HAND_NET_NUM_CLASSES]);
         Ok(())
     }
 
@@ -192,11 +216,11 @@ impl HandNetSession {
             width,
             height,
             roi,
-            ACTION_INPUT_SIZE,
+            HAND_NET_INPUT_SIZE,
             &mut self.input_buf,
         )?;
         let input_tensor = TensorRef::from_array_view((
-            [1usize, 3usize, ACTION_INPUT_SIZE, ACTION_INPUT_SIZE],
+            [1usize, 3usize, HAND_NET_INPUT_SIZE, HAND_NET_INPUT_SIZE],
             self.input_buf.as_slice(),
         ))?;
         let outputs = self.session.run(ort::inputs![input_tensor])?;
@@ -213,7 +237,7 @@ impl HandNetSession {
             || rz.len() < HAND_NET_NUM_KEYPOINTS
             || pres.is_empty()
             || hand.is_empty()
-            || act.len() < PATH_B_NUM_CLASSES
+            || act.len() < HAND_NET_NUM_CLASSES
         {
             return Err(VisionError::InvalidModelIo {
                 model: "hand_net",
@@ -234,7 +258,7 @@ impl HandNetSession {
         self.raw_buf.handedness_logit = hand[0];
         self.raw_buf
             .action_logits
-            .copy_from_slice(&act[..PATH_B_NUM_CLASSES]);
+            .copy_from_slice(&act[..HAND_NET_NUM_CLASSES]);
 
         decode_hand_net_result(&self.raw_buf, roi, width, height, decode_mode)
     }
@@ -264,14 +288,15 @@ pub fn decode_hand_net_result(
     let mut points = [Vec3::ZERO; HAND_NET_NUM_KEYPOINTS];
     for i in 0..HAND_NET_NUM_KEYPOINTS {
         let (u, v) = crop_points_px[i];
-        let proj = roi.unproject_pixel_sized(u, v, ACTION_INPUT_SIZE);
+        let proj = roi.unproject_pixel_sized(u, v, HAND_NET_INPUT_SIZE);
         points[i] = Vec3::new(proj.x * inv_w, proj.y * inv_h, raw.rel_z[i]);
     }
 
     let presence_prob = sigmoid(raw.presence_logit);
     // Verified in Block C4 Step 2: HandNet polarity matches MediaPipe directly (26/30, phys 28/30).
     let handedness_prob = sigmoid(raw.handedness_logit);
-    let (action_class, action_conf) = softmax_top1(&raw.action_logits);
+    let action_probs = softmax_probs(&raw.action_logits);
+    let (action_class, action_conf) = argmax_prob(&action_probs);
 
     // Presence gating strictly uses `presence_prob`, never `action_class == 9` (`no_hand`).
     let present = presence_prob >= HAND_NET_PRESENCE_THRESHOLD;
@@ -287,9 +312,49 @@ pub fn decode_hand_net_result(
         presence_prob,
         present,
         handedness_prob,
+        action_probs,
         action_class,
         action_conf,
     })
+}
+
+#[must_use]
+pub fn softmax_probs(logits: &[f32; HAND_NET_NUM_CLASSES]) -> [f32; HAND_NET_NUM_CLASSES] {
+    let mut max_val = f32::NEG_INFINITY;
+    for &v in logits {
+        if v > max_val {
+            max_val = v;
+        }
+    }
+    if !max_val.is_finite() {
+        return [0.0; HAND_NET_NUM_CLASSES];
+    }
+    let mut probs = [0.0_f32; HAND_NET_NUM_CLASSES];
+    let mut sum = 0.0_f32;
+    for (dst, &v) in probs.iter_mut().zip(logits.iter()) {
+        let e = (v - max_val).exp();
+        *dst = e;
+        sum += e;
+    }
+    if sum > 0.0 {
+        let inv = 1.0 / sum;
+        for p in &mut probs {
+            *p *= inv;
+        }
+    }
+    probs
+}
+
+fn argmax_prob(probs: &[f32; HAND_NET_NUM_CLASSES]) -> (usize, f32) {
+    let mut best_idx = 0usize;
+    let mut best_val = probs[0];
+    for (i, &p) in probs.iter().enumerate().skip(1) {
+        if p > best_val {
+            best_val = p;
+            best_idx = i;
+        }
+    }
+    (best_idx, best_val)
 }
 
 #[must_use]
@@ -378,7 +443,12 @@ fn validate_hand_net_io(session: &Session) -> Result<(), VisionError> {
             details: format!("expected f32 input, got {ty:?}"),
         });
     }
-    let expected_in = [1i64, 3, ACTION_INPUT_SIZE as i64, ACTION_INPUT_SIZE as i64];
+    let expected_in = [
+        1i64,
+        3,
+        HAND_NET_INPUT_SIZE as i64,
+        HAND_NET_INPUT_SIZE as i64,
+    ];
     let in_dims: &[i64] = shape;
     if in_dims != expected_in {
         return Err(VisionError::InvalidModelIo {
@@ -475,7 +545,7 @@ mod tests {
         let mut raw = HandNetRawOutput {
             presence_logit: 4.0,   // sigmoid ~ 0.982
             handedness_logit: 3.0, // right hand
-            action_logits: [-5.0; PATH_B_NUM_CLASSES],
+            action_logits: [-5.0; HAND_NET_NUM_CLASSES],
             ..HandNetRawOutput::default()
         };
         raw.action_logits[9] = 10.0; // action says `no_hand`

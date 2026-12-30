@@ -44,9 +44,26 @@ pub const PINKY_VOLUME_ENGAGE_RADIUS: f32 = 0.045;
 pub const PINKY_VOLUME_STEP_DIST: f32 = 0.015;
 const PINKY_VOLUME_MAX_STEPS_PER_FRAME: usize = 4;
 const SWIPE_COOLDOWN_S: f64 = 0.55;
+/// Number of ordered action classes emitted by `Airbornesis-HandNet`'s ActionHead.
+pub const ACTION_HEAD_NUM_CLASSES: usize = 10;
 const PINCH_MASK_LEFT: u8 = 1 << 0;
 const PINCH_MASK_RIGHT: u8 = 1 << 1;
 const PINCH_MASK_MIDDLE: u8 = 1 << 2;
+
+/// Optional multi-task ActionHead softmax probabilities aligned with `PATH_B_CLASS_NAMES`:
+/// `0:open_palm, 1:fist, 2:left_pinch, 3:right_pinch, 4:middle_pinch, 5:scroll, 6:zoom,
+/// 7:pinky_swipe, 8:index_swipe, 9:no_hand`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ActionHint {
+    pub probs: [f32; ACTION_HEAD_NUM_CLASSES],
+}
+
+impl ActionHint {
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.probs.iter().all(|v| v.is_finite())
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScrollAxis {
@@ -327,6 +344,13 @@ impl GestureStateMachine {
     }
 
     #[must_use]
+    pub fn personal_profile_matches_backend(&self) -> bool {
+        self.personal_profile
+            .as_ref()
+            .is_some_and(|p| p.model_backend == self.config.compute.landmark_backend)
+    }
+
+    #[must_use]
     pub const fn ballistics(&self) -> &TouchpadBallistics {
         &self.ballistics
     }
@@ -350,6 +374,20 @@ impl GestureStateMachine {
         landmarks: Option<&HandLandmarks>,
         filtered_anchor: Vec2,
         raw_anchor: Vec2,
+        dt: f32,
+    ) -> ActionBatch {
+        self.step_with_raw_anchor_and_action(landmarks, filtered_anchor, raw_anchor, None, dt)
+    }
+
+    /// Processes one frame with optional multi-task `ActionHint` probabilities from `HandNet`.
+    /// Hand presence is gated strictly on `landmarks.confidence >= 0.50`; `ActionHint` class 9
+    /// (`no_hand`) is treated as neutral and never drops tracking.
+    pub fn step_with_raw_anchor_and_action(
+        &mut self,
+        landmarks: Option<&HandLandmarks>,
+        filtered_anchor: Vec2,
+        raw_anchor: Vec2,
+        action_hint: Option<ActionHint>,
         dt: f32,
     ) -> ActionBatch {
         let mut out = ActionBatch::new();
@@ -379,7 +417,7 @@ impl GestureStateMachine {
         let ext_ratios = lm.finger_extension_ratios();
         let postures = self.curl_tracker.update(ext_ratios);
         let raw_pinch = lm.pinch_ratios();
-        let pinch = self.effective_pinch(lm, ext_ratios, raw_pinch);
+        let pinch = self.effective_pinch(lm, ext_ratios, raw_pinch, action_hint);
 
         if self.state == GestureState::NoHand {
             self.state = GestureState::Tracking;
@@ -1464,6 +1502,7 @@ impl GestureStateMachine {
         lm: &HandLandmarks,
         ext_ratios: [f32; 4],
         raw_pinch: PinchRatios,
+        action_hint: Option<ActionHint>,
     ) -> PinchRatios {
         let in_left_hold = matches!(
             self.state,
@@ -1480,36 +1519,55 @@ impl GestureStateMachine {
         } else {
             raw_pinch.index
         };
-        if let Some(profile) = &self.personal_profile {
-            let not_curled_fist = ext_ratios.iter().any(|&r| r > 0.98);
-            let scroll_or_zoom_inactive = !(ext_ratios[0] > 1.15
-                && ext_ratios[1] > 1.15
-                && ext_ratios[2] < 1.05
-                && ext_ratios[3] < 1.05);
-            let secondary_safe = raw_pinch.middle >= self.middle_enter_ratio() + 0.04
-                && raw_pinch.ring >= self.middle_enter_ratio() + 0.04
-                && !matches!(
-                    self.state,
-                    GestureState::RightPinchPending | GestureState::MiddlePinchPending
-                );
-            if not_curled_fist
-                && scroll_or_zoom_inactive
-                && secondary_safe
-                && raw_pinch.index < 0.62
-            {
-                let probs = profile.predict_probs(lm);
-                if in_left_hold {
-                    if probs[1] >= 0.45 && probs[1] > probs[2] + 0.15 {
-                        idx = idx.min((self.config.gestures.pinch_exit_ratio - 0.05).max(0.05));
-                    }
-                } else if probs[1] >= 0.78
-                    && probs[1] - probs[2] >= 0.35
-                    && probs[1] - probs[0] >= 0.30
-                {
-                    idx = idx.min((self.config.gestures.pinch_enter_ratio - 0.05).max(0.05));
+
+        let not_curled_fist = ext_ratios.iter().any(|&r| r > 0.98);
+        let scroll_or_zoom_inactive = !(ext_ratios[0] > 1.15
+            && ext_ratios[1] > 1.15
+            && ext_ratios[2] < 1.05
+            && ext_ratios[3] < 1.05);
+        let secondary_safe = raw_pinch.middle >= self.middle_enter_ratio() + 0.04
+            && raw_pinch.ring >= self.middle_enter_ratio() + 0.04
+            && !matches!(
+                self.state,
+                GestureState::RightPinchPending | GestureState::MiddlePinchPending
+            );
+        let assist_guards_ok = not_curled_fist && scroll_or_zoom_inactive && secondary_safe;
+
+        if let Some(profile) = &self.personal_profile
+            && profile.model_backend == self.config.compute.landmark_backend
+            && assist_guards_ok
+            && raw_pinch.index < 0.62
+        {
+            let probs = profile.predict_probs(lm);
+            if in_left_hold {
+                if probs[1] >= 0.45 && probs[1] > probs[2] + 0.15 {
+                    idx = idx.min((self.config.gestures.pinch_exit_ratio - 0.05).max(0.05));
                 }
+            } else if probs[1] >= 0.78 && probs[1] - probs[2] >= 0.35 && probs[1] - probs[0] >= 0.30
+            {
+                idx = idx.min((self.config.gestures.pinch_enter_ratio - 0.05).max(0.05));
             }
         }
+
+        // Optional conservative left-pinch assist from HandNet's multi-task ActionHead.
+        // Class 9 (`no_hand`) is ignored here so it stays neutral while presence >= 0.50.
+        if self.config.gestures.use_action_head_fusion
+            && let Some(hint) = action_hint.filter(ActionHint::is_valid)
+            && assist_guards_ok
+            && raw_pinch.index < 0.58
+        {
+            let p_open = hint.probs[0];
+            let p_left = hint.probs[2];
+            let p_right = hint.probs[3];
+            if in_left_hold {
+                if p_left >= 0.50 && p_left > p_right + 0.15 {
+                    idx = idx.min((self.config.gestures.pinch_exit_ratio - 0.05).max(0.05));
+                }
+            } else if p_left >= 0.80 && p_left - p_right >= 0.35 && p_left - p_open >= 0.30 {
+                idx = idx.min((self.config.gestures.pinch_enter_ratio - 0.05).max(0.05));
+            }
+        }
+
         PinchRatios {
             index: idx,
             ..raw_pinch

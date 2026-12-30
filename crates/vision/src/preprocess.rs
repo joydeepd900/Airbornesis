@@ -155,7 +155,6 @@ impl HandRoi {
     }
 
     /// Maps a crop pixel coordinate `(u, v) in [0, crop_size)^2` back to source camera pixel.
-    #[cfg(feature = "dev-capture")]
     #[must_use]
     pub fn unproject_pixel_sized(&self, u: f32, v: f32, crop_size: usize) -> Vec2 {
         let inv = 1.0 / crop_size.max(1) as f32;
@@ -347,7 +346,6 @@ pub fn warp_roi_rgb24_u8(
 /// Warps an oriented `HandRoi` from an unmirrored RGB24 frame into a square
 /// `dst_size × dst_size` upright RGB `f32` tensor in `NCHW` layout (`[0.0, 1.0]`),
 /// reusing the exact same affine math and bilinear sampler as [`warp_roi_rgb24`].
-#[cfg(feature = "dev-capture")]
 pub fn warp_roi_rgb24_nchw_f32(
     rgb: &[u8],
     src_width: u32,
@@ -796,7 +794,6 @@ mod tests {
         assert_eq!(&crop192[0..3], &[0, 0, 0]);
     }
 
-    #[cfg(feature = "dev-capture")]
     #[test]
     fn warp_roi_nchw_f32_matches_transposed_nhwc_exact() {
         let w = 64u32;

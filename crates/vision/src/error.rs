@@ -14,6 +14,12 @@ or `bash assets/models/download_models.sh` (Linux/macOS)."
         handpose_path: PathBuf,
     },
 
+    #[error(
+        "Airbornesis-HandNet model not found at '{model_path}'. \
+Place `hand_net_int8.onnx` in your models directory or switch `[compute] landmark_backend = \"mediapipe\"` in config.toml."
+    )]
+    HandNetModelMissing { model_path: PathBuf },
+
     #[error("ONNX model '{model}' has incompatible I/O signature: {details}")]
     InvalidModelIo {
         model: &'static str,

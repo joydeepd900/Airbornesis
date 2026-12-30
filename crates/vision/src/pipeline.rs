@@ -1,14 +1,19 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use airbornesis_core::{AppConfig, HandLandmarks, Vec2, Vec3};
+use airbornesis_core::{ActionHint, AppConfig, HandLandmarks, LandmarkBackend, Vec2, Vec3};
 use ort::environment::Environment;
 
 use crate::error::VisionError;
+use crate::hand_net::{HandNetSession, SimccDecodeMode};
 use crate::landmarks::HandLandmarkEstimator;
 use crate::palm::{PalmDetection, PalmDetector, PalmSelectOptions};
 use crate::preprocess::HandRoi;
 use crate::session::ModelSource;
+
+pub const PALM_MODEL_NAME: &str = "palm_detection_mediapipe_2023feb.onnx";
+pub const HANDPOSE_MODEL_NAME: &str = "handpose_estimation_mediapipe_2023feb.onnx";
+pub const HAND_NET_MODEL_NAME: &str = "hand_net_int8.onnx";
 
 #[cfg(feature = "embed-models")]
 const EMBEDDED_PALM_ONNX: &[u8] =
@@ -46,14 +51,64 @@ pub struct VisionTimings {
 #[derive(Debug, Clone)]
 pub struct VisionOutput {
     pub landmarks: Option<HandLandmarks>,
+    pub action_hint: Option<ActionHint>,
     pub roi: Option<HandRoi>,
     pub timings: VisionTimings,
+}
+
+enum Stage2Estimator {
+    MediaPipe(HandLandmarkEstimator),
+    HandNet(HandNetSession),
+}
+
+impl Stage2Estimator {
+    fn active_provider(&self) -> &str {
+        match self {
+            Self::MediaPipe(est) => est.active_provider(),
+            Self::HandNet(net) => net.active_provider(),
+        }
+    }
+
+    fn estimate_unmirrored(
+        &mut self,
+        rgb: &[u8],
+        width: u32,
+        height: u32,
+        roi: &HandRoi,
+    ) -> Result<(HandLandmarks, Option<ActionHint>), VisionError> {
+        match self {
+            Self::MediaPipe(est) => Ok((est.estimate_unmirrored(rgb, width, height, roi)?, None)),
+            Self::HandNet(net) => {
+                let res =
+                    net.estimate_unmirrored(rgb, width, height, roi, SimccDecodeMode::default())?;
+                Ok((
+                    res.landmarks,
+                    Some(ActionHint {
+                        probs: res.action_probs,
+                    }),
+                ))
+            }
+        }
+    }
+}
+
+/// Opaque handle to an ONNX Runtime environment owned by the vision pipeline caller.
+/// Keeping this handle alive prevents `ort 2.0.0-rc.15`'s internal `OnceLock<Weak<_>>`
+/// from becoming permanently poisoned after a failed model load.
+#[derive(Clone)]
+pub struct VisionEnvironment(Environment);
+
+impl VisionEnvironment {
+    pub fn init() -> Result<Self, VisionError> {
+        Ok(Self(ort::init().with_name("airbornesis").build()?))
+    }
 }
 
 pub struct VisionPipeline {
     _env: Environment,
     palm: PalmDetector,
-    handpose: HandLandmarkEstimator,
+    stage2: Stage2Estimator,
+    active_backend: LandmarkBackend,
     mode: TrackingMode,
     prev_roi: Option<HandRoi>,
     prev_unmirrored_lm: Option<[Vec3; 21]>,
@@ -66,15 +121,64 @@ pub struct VisionPipeline {
 }
 
 impl VisionPipeline {
+    /// Checks that all required ONNX files for the selected backend exist (or are embedded)
+    /// before initializing ONNX Runtime or loading Stage 1.
+    pub fn validate_dir_models_exist(
+        models_dir: &Path,
+        config: &AppConfig,
+    ) -> Result<(), VisionError> {
+        let palm_path = models_dir.join(PALM_MODEL_NAME);
+        let handpose_path = models_dir.join(HANDPOSE_MODEL_NAME);
+        let embedded = cfg!(feature = "embed-models");
+
+        if !palm_path.is_file() && !embedded {
+            return Err(VisionError::ModelsMissing {
+                palm_path,
+                handpose_path,
+            });
+        }
+
+        match config.compute.landmark_backend {
+            LandmarkBackend::MediaPipe => {
+                if !handpose_path.is_file() && !embedded {
+                    return Err(VisionError::ModelsMissing {
+                        palm_path,
+                        handpose_path,
+                    });
+                }
+            }
+            LandmarkBackend::HandNet => {
+                let hand_net_path = models_dir.join(HAND_NET_MODEL_NAME);
+                if !hand_net_path.is_file() {
+                    return Err(VisionError::HandNetModelMissing {
+                        model_path: hand_net_path,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn load_from_dir(models_dir: &Path, config: &AppConfig) -> Result<Self, VisionError> {
-        let env = ort::init().with_name("airbornesis").build()?;
-        let (palm, handpose) = Self::build_models_from_dir(&env, models_dir, config)?;
-        let active_provider_name = handpose.active_provider().to_string();
+        Self::validate_dir_models_exist(models_dir, config)?;
+        let env = VisionEnvironment::init()?;
+        Self::load_from_dir_with_env(&env, models_dir, config)
+    }
+
+    pub fn load_from_dir_with_env(
+        env: &VisionEnvironment,
+        models_dir: &Path,
+        config: &AppConfig,
+    ) -> Result<Self, VisionError> {
+        Self::validate_dir_models_exist(models_dir, config)?;
+        let (palm, stage2) = Self::build_models_from_dir(&env.0, models_dir, config)?;
+        let active_provider_name = stage2.active_provider().to_string();
 
         Ok(Self {
-            _env: env,
+            _env: env.0.clone(),
             palm,
-            handpose,
+            stage2,
+            active_backend: config.compute.landmark_backend,
             mode: TrackingMode::Searching,
             prev_roi: None,
             prev_unmirrored_lm: None,
@@ -92,10 +196,12 @@ impl VisionPipeline {
         models_dir: &Path,
         config: &AppConfig,
     ) -> Result<(), VisionError> {
-        let (palm, handpose) = Self::build_models_from_dir(&self._env, models_dir, config)?;
-        self.active_provider_name = handpose.active_provider().to_string();
+        Self::validate_dir_models_exist(models_dir, config)?;
+        let (palm, stage2) = Self::build_models_from_dir(&self._env, models_dir, config)?;
+        self.active_provider_name = stage2.active_provider().to_string();
         self.palm = palm;
-        self.handpose = handpose;
+        self.stage2 = stage2;
+        self.active_backend = config.compute.landmark_backend;
         self.reset_tracking();
         Ok(())
     }
@@ -104,44 +210,71 @@ impl VisionPipeline {
         env: &Environment,
         models_dir: &Path,
         config: &AppConfig,
-    ) -> Result<(PalmDetector, HandLandmarkEstimator), VisionError> {
-        let palm_path = models_dir.join("palm_detection_mediapipe_2023feb.onnx");
-        let handpose_path = models_dir.join("handpose_estimation_mediapipe_2023feb.onnx");
-        if palm_path.is_file() && handpose_path.is_file() {
-            let palm = PalmDetector::load_from_source(
-                env,
-                ModelSource::File(&palm_path),
-                &config.compute,
-            )?;
-            let handpose = HandLandmarkEstimator::load_from_source(
-                env,
-                ModelSource::File(&handpose_path),
-                &config.compute,
-            )?;
-            return Ok((palm, handpose));
-        }
+    ) -> Result<(PalmDetector, Stage2Estimator), VisionError> {
+        let palm_path = models_dir.join(PALM_MODEL_NAME);
+        let handpose_path = models_dir.join(HANDPOSE_MODEL_NAME);
+        let palm = if palm_path.is_file() {
+            PalmDetector::load_from_source(env, ModelSource::File(&palm_path), &config.compute)?
+        } else {
+            #[cfg(feature = "embed-models")]
+            {
+                PalmDetector::load_from_source(
+                    env,
+                    ModelSource::Memory(EMBEDDED_PALM_ONNX),
+                    &config.compute,
+                )?
+            }
+            #[cfg(not(feature = "embed-models"))]
+            {
+                return Err(VisionError::ModelsMissing {
+                    palm_path,
+                    handpose_path,
+                });
+            }
+        };
 
-        #[cfg(feature = "embed-models")]
-        {
-            let palm = PalmDetector::load_from_source(
-                env,
-                ModelSource::Memory(EMBEDDED_PALM_ONNX),
-                &config.compute,
-            )?;
-            let handpose = HandLandmarkEstimator::load_from_source(
-                env,
-                ModelSource::Memory(EMBEDDED_HANDPOSE_ONNX),
-                &config.compute,
-            )?;
-            Ok((palm, handpose))
-        }
-        #[cfg(not(feature = "embed-models"))]
-        {
-            Err(VisionError::ModelsMissing {
-                palm_path,
-                handpose_path,
-            })
-        }
+        let stage2 = match config.compute.landmark_backend {
+            LandmarkBackend::MediaPipe => {
+                if handpose_path.is_file() {
+                    Stage2Estimator::MediaPipe(HandLandmarkEstimator::load_from_source(
+                        env,
+                        ModelSource::File(&handpose_path),
+                        &config.compute,
+                    )?)
+                } else {
+                    #[cfg(feature = "embed-models")]
+                    {
+                        Stage2Estimator::MediaPipe(HandLandmarkEstimator::load_from_source(
+                            env,
+                            ModelSource::Memory(EMBEDDED_HANDPOSE_ONNX),
+                            &config.compute,
+                        )?)
+                    }
+                    #[cfg(not(feature = "embed-models"))]
+                    {
+                        return Err(VisionError::ModelsMissing {
+                            palm_path,
+                            handpose_path,
+                        });
+                    }
+                }
+            }
+            LandmarkBackend::HandNet => {
+                let hand_net_path = models_dir.join(HAND_NET_MODEL_NAME);
+                if !hand_net_path.is_file() {
+                    return Err(VisionError::HandNetModelMissing {
+                        model_path: hand_net_path,
+                    });
+                }
+                Stage2Estimator::HandNet(HandNetSession::load_from_source(
+                    env,
+                    ModelSource::File(&hand_net_path),
+                    &config.compute,
+                )?)
+            }
+        };
+
+        Ok((palm, stage2))
     }
 
     pub fn load(
@@ -188,7 +321,8 @@ impl VisionPipeline {
         Ok(Self {
             _env: env,
             palm,
-            handpose,
+            stage2: Stage2Estimator::MediaPipe(handpose),
+            active_backend: LandmarkBackend::MediaPipe,
             mode: TrackingMode::Searching,
             prev_roi: None,
             prev_unmirrored_lm: None,
@@ -209,6 +343,11 @@ impl VisionPipeline {
     #[must_use]
     pub fn active_provider_name(&self) -> &str {
         &self.active_provider_name
+    }
+
+    #[must_use]
+    pub const fn active_backend(&self) -> LandmarkBackend {
+        self.active_backend
     }
 
     #[cfg(feature = "dev-capture")]
@@ -275,6 +414,7 @@ impl VisionPipeline {
                 if self.should_throttle_idle(config, total_start) {
                     return Ok(VisionOutput {
                         landmarks: None,
+                        action_hint: None,
                         roi: None,
                         timings: VisionTimings {
                             mode: TrackingMode::Searching,
@@ -300,6 +440,7 @@ impl VisionPipeline {
                 let Some(det) = detection else {
                     return Ok(VisionOutput {
                         landmarks: None,
+                        action_hint: None,
                         roi: None,
                         timings: VisionTimings {
                             mode: TrackingMode::Searching,
@@ -313,9 +454,8 @@ impl VisionPipeline {
 
                 let roi = HandRoi::from_palm_detection(&det);
                 let lm_start = Instant::now();
-                let raw_lm = self
-                    .handpose
-                    .estimate_unmirrored(rgb, width, height, &roi)?;
+                let (raw_lm, action_hint) =
+                    self.stage2.estimate_unmirrored(rgb, width, height, &roi)?;
                 let landmark_ms = lm_start.elapsed().as_secs_f32() * 1000.0;
 
                 if raw_lm.confidence >= HAND_CONFIDENCE_THRESHOLD {
@@ -341,6 +481,7 @@ impl VisionPipeline {
                     let output_lm = apply_mirror(raw_lm, config.camera.mirror_horizontal);
                     return Ok(VisionOutput {
                         landmarks: Some(output_lm),
+                        action_hint,
                         roi: Some(roi),
                         timings: VisionTimings {
                             mode: TrackingMode::Tracking,
@@ -354,6 +495,7 @@ impl VisionPipeline {
 
                 Ok(VisionOutput {
                     landmarks: None,
+                    action_hint: None,
                     roi: Some(roi),
                     timings: VisionTimings {
                         mode: TrackingMode::Searching,
@@ -375,9 +517,8 @@ impl VisionPipeline {
                 };
 
                 let lm_start = Instant::now();
-                let mut raw_lm = self
-                    .handpose
-                    .estimate_unmirrored(rgb, width, height, &roi)?;
+                let (mut raw_lm, mut action_hint) =
+                    self.stage2.estimate_unmirrored(rgb, width, height, &roi)?;
                 let mut landmark_ms = lm_start.elapsed().as_secs_f32() * 1000.0;
 
                 if raw_lm.confidence < HAND_CONFIDENCE_THRESHOLD {
@@ -387,6 +528,7 @@ impl VisionPipeline {
                     }
                     return Ok(VisionOutput {
                         landmarks: None,
+                        action_hint: None,
                         roi: self.prev_roi,
                         timings: VisionTimings {
                             mode: self.mode,
@@ -419,12 +561,13 @@ impl VisionPipeline {
                     if let Some(det) = reanchor_det {
                         let fresh_roi = HandRoi::from_palm_detection(&det);
                         let retry_start = Instant::now();
-                        let recovered = self
-                            .handpose
+                        let (recovered, recovered_action) = self
+                            .stage2
                             .estimate_unmirrored(rgb, width, height, &fresh_roi)?;
                         landmark_ms += retry_start.elapsed().as_secs_f32() * 1000.0;
                         if recovered.confidence >= HAND_CONFIDENCE_THRESHOLD {
                             raw_lm = recovered;
+                            action_hint = recovered_action;
                             roi = fresh_roi;
                             self.prev_roi = None;
                         }
@@ -451,6 +594,7 @@ impl VisionPipeline {
 
                 Ok(VisionOutput {
                     landmarks: Some(output_lm),
+                    action_hint,
                     roi: Some(roi),
                     timings: VisionTimings {
                         mode: TrackingMode::Tracking,
@@ -729,6 +873,25 @@ mod tests {
             Err(err) => err,
         };
         assert!(matches!(err, VisionError::ModelsMissing { .. }));
+
+        // Repeated missing-model attempts must never poison ort's single-environment OnceLock.
+        let mut hn_cfg = AppConfig::default();
+        hn_cfg.compute.landmark_backend = LandmarkBackend::HandNet;
+        let err2 = match VisionPipeline::load_from_dir(Path::new("nonexistent_models_dir"), &hn_cfg)
+        {
+            Ok(_) => panic!("missing HandNet directory must fail"),
+            Err(err) => err,
+        };
+        assert!(matches!(err2, VisionError::ModelsMissing { .. }));
+
+        let err3 = match VisionPipeline::load_from_dir(
+            Path::new("nonexistent_models_dir"),
+            &AppConfig::default(),
+        ) {
+            Ok(_) => panic!("second missing MediaPipe attempt must fail cleanly"),
+            Err(err) => err,
+        };
+        assert!(matches!(err3, VisionError::ModelsMissing { .. }));
     }
 
     #[test]

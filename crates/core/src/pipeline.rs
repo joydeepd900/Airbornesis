@@ -3,7 +3,7 @@ use crate::config::AppConfig;
 use crate::filter::{
     DwellPointerFilter, LandmarkOneEuroFilter, OneEuroFilter2D, OneEuroParams, PointerFilter,
 };
-use crate::gesture_fsm::GestureStateMachine;
+use crate::gesture_fsm::{ActionHint, GestureStateMachine};
 use crate::landmarks::HandLandmarks;
 use crate::math::Vec2;
 use crate::personal_click::PersonalClickProfile;
@@ -93,6 +93,11 @@ impl CorePipeline {
     }
 
     #[must_use]
+    pub fn personal_profile_matches_backend(&self) -> bool {
+        self.fsm.personal_profile_matches_backend()
+    }
+
+    #[must_use]
     pub fn swipe_origin(&self) -> Option<Vec2> {
         self.fsm.swipe_origin()
     }
@@ -103,6 +108,15 @@ impl CorePipeline {
     }
 
     pub fn update(&mut self, landmarks: Option<&HandLandmarks>, dt: f32) -> ActionBatch {
+        self.update_with_action(landmarks, None, dt)
+    }
+
+    pub fn update_with_action(
+        &mut self,
+        landmarks: Option<&HandLandmarks>,
+        action_hint: Option<ActionHint>,
+        dt: f32,
+    ) -> ActionBatch {
         let valid = landmarks.filter(|l| l.is_finite() && l.confidence >= 0.50);
         // Always feed raw (un-prefiltered) palm anchor to PointerFilter so cursor
         // smoothing and predictive lead never double-filter or lag behind gestures.
@@ -122,9 +136,13 @@ impl CorePipeline {
         });
 
         let prev_state = self.fsm.state();
-        let batch =
-            self.fsm
-                .step_with_raw_anchor(gesture_lm.as_ref(), filtered_anchor, raw_anchor, dt);
+        let batch = self.fsm.step_with_raw_anchor_and_action(
+            gesture_lm.as_ref(),
+            filtered_anchor,
+            raw_anchor,
+            action_hint,
+            dt,
+        );
         let next_state = self.fsm.state();
 
         if next_state == GestureState::NoHand && prev_state != GestureState::NoHand {
@@ -309,5 +327,168 @@ mod tests {
             sum_heavy, sum_snappy,
             "ScrollActive must use dedicated 0-lead filter unaffected by pointer smoothness/dwell/lead"
         );
+    }
+
+    #[test]
+    fn action_hint_no_hand_never_drops_tracking_and_left_pinch_fusion_is_opt_in() {
+        use crate::config::LandmarkBackend;
+        use crate::landmarks::{
+            INDEX_DIP, INDEX_PIP, MIDDLE_DIP, MIDDLE_PIP, MIDDLE_TIP, PINKY_DIP, PINKY_MCP,
+            PINKY_PIP, PINKY_TIP, RING_DIP, RING_MCP, RING_PIP, RING_TIP, THUMB_IP, THUMB_MCP,
+            THUMB_TIP,
+        };
+
+        // Build a tilted open-to-near-pinch hand where raw pinch.index ~ 0.48 (< 0.58 guard, > 0.28 enter).
+        let make_near_pinch = || -> HandLandmarks {
+            let mut pts = [Vec3::ZERO; 21];
+            let s = 0.20_f32;
+            pts[WRIST] = Vec3::new(0.50, 0.70, 0.0);
+            pts[INDEX_MCP] = Vec3::new(0.46, 0.51, 0.0);
+            pts[MIDDLE_MCP] = Vec3::new(0.50, 0.50, 0.0);
+            pts[RING_MCP] = Vec3::new(0.54, 0.51, 0.0);
+            pts[PINKY_MCP] = Vec3::new(0.58, 0.53, 0.0);
+            pts[INDEX_PIP] = Vec3::new(0.46, 0.42, 0.0);
+            pts[INDEX_DIP] = Vec3::new(0.46, 0.36, 0.0);
+            pts[INDEX_TIP] = Vec3::new(0.46, 0.31, 0.0);
+            pts[MIDDLE_PIP] = Vec3::new(0.50, 0.40, 0.0);
+            pts[MIDDLE_DIP] = Vec3::new(0.50, 0.34, 0.0);
+            pts[MIDDLE_TIP] = Vec3::new(0.50, 0.28, 0.0);
+            pts[RING_PIP] = Vec3::new(0.54, 0.41, 0.0);
+            pts[RING_DIP] = Vec3::new(0.54, 0.36, 0.0);
+            pts[RING_TIP] = Vec3::new(0.54, 0.31, 0.0);
+            pts[PINKY_PIP] = Vec3::new(0.58, 0.44, 0.0);
+            pts[PINKY_DIP] = Vec3::new(0.58, 0.40, 0.0);
+            pts[PINKY_TIP] = Vec3::new(0.58, 0.36, 0.0);
+            pts[THUMB_MCP] = Vec3::new(0.41, 0.60, 0.0);
+            pts[THUMB_IP] = Vec3::new(0.39, 0.50, 0.0);
+            // Distance to INDEX_TIP ~= 0.095 -> ratio ~ 0.475 (< 0.58, > 0.28).
+            pts[THUMB_TIP] = Vec3::new(0.38, 0.36, 0.0);
+            let _ = s;
+            HandLandmarks {
+                points: pts,
+                world_points: None,
+                confidence: 0.96,
+                is_right_hand: true,
+            }
+        };
+
+        let lm = make_near_pinch();
+        let no_hand_hint = ActionHint {
+            probs: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.99],
+        };
+        let left_pinch_hint = ActionHint {
+            probs: [0.05, 0.0, 0.90, 0.02, 0.0, 0.0, 0.0, 0.0, 0.0, 0.03],
+        };
+
+        let mut cfg_off = AppConfig::default();
+        cfg_off.compute.landmark_backend = LandmarkBackend::HandNet;
+        cfg_off.gestures.tilt_pinch_assist = false;
+        cfg_off.gestures.use_action_head_fusion = false;
+        let mut pipe_off = CorePipeline::new(cfg_off);
+
+        let dt = 1.0 / 60.0;
+        for _ in 0..8 {
+            pipe_off.update_with_action(Some(&lm), Some(no_hand_hint), dt);
+        }
+        assert_eq!(pipe_off.state(), GestureState::Tracking);
+
+        for _ in 0..4 {
+            pipe_off.update_with_action(Some(&lm), Some(left_pinch_hint), dt);
+        }
+        assert_eq!(
+            pipe_off.state(),
+            GestureState::Tracking,
+            "fusion disabled must ignore ActionHint"
+        );
+
+        let mut cfg_on = AppConfig::default();
+        cfg_on.compute.landmark_backend = LandmarkBackend::HandNet;
+        cfg_on.gestures.tilt_pinch_assist = false;
+        cfg_on.gestures.use_action_head_fusion = true;
+        let mut pipe_on = CorePipeline::new(cfg_on);
+        pipe_on.update_with_action(Some(&lm), Some(no_hand_hint), dt);
+        assert_eq!(pipe_on.state(), GestureState::Tracking);
+        pipe_on.update_with_action(Some(&lm), Some(left_pinch_hint), dt);
+        assert_eq!(pipe_on.state(), GestureState::LeftPinchPending);
+
+        // Class 9 (`no_hand`) while already tracking must keep tracking alive.
+        let mut cfg_hold = AppConfig::default();
+        cfg_hold.compute.landmark_backend = LandmarkBackend::HandNet;
+        cfg_hold.gestures.use_action_head_fusion = true;
+        let mut pipe_hold = CorePipeline::new(cfg_hold);
+        for _ in 0..6 {
+            pipe_hold.update_with_action(Some(&lm), Some(no_hand_hint), dt);
+        }
+        assert_eq!(pipe_hold.state(), GestureState::Tracking);
+    }
+
+    #[test]
+    fn personal_click_profile_is_skipped_on_backend_mismatch() {
+        use crate::config::LandmarkBackend;
+        use crate::landmarks::{
+            INDEX_DIP, INDEX_PIP, MIDDLE_TIP, PINKY_MCP, PINKY_TIP, RING_MCP, RING_TIP, THUMB_IP,
+            THUMB_MCP, THUMB_TIP,
+        };
+        use crate::personal_click::fit_personal_click_profile_for_backend;
+
+        let make_pose = |mode: usize, i: usize| -> HandLandmarks {
+            let mut pts = [Vec3::ZERO; 21];
+            pts[WRIST] = Vec3::new(0.50, 0.70, 0.0);
+            pts[MIDDLE_MCP] = Vec3::new(0.50, 0.50, 0.0);
+            pts[INDEX_MCP] = Vec3::new(0.45, 0.51, 0.0);
+            pts[RING_MCP] = Vec3::new(0.55, 0.52, 0.0);
+            pts[PINKY_MCP] = Vec3::new(0.59, 0.54, 0.0);
+            pts[THUMB_MCP] = Vec3::new(0.42, 0.60, 0.0);
+            pts[THUMB_IP] = Vec3::new(0.40, 0.54, 0.0);
+            pts[INDEX_PIP] = Vec3::new(0.45, 0.43, 0.0);
+            pts[INDEX_DIP] = Vec3::new(0.45, 0.37, 0.0);
+            pts[INDEX_TIP] = Vec3::new(0.45 + i as f32 * 0.0005, 0.32, 0.0);
+            pts[MIDDLE_TIP] = Vec3::new(0.50, 0.30, 0.0);
+            pts[RING_TIP] = Vec3::new(0.55, 0.33, 0.0);
+            pts[PINKY_TIP] = Vec3::new(0.59, 0.38, 0.0);
+            pts[THUMB_TIP] = match mode {
+                0 => Vec3::new(0.36, 0.33, 0.0),
+                1 => Vec3::new(0.41, 0.36, 0.0),
+                _ => Vec3::new(0.50, 0.33, 0.0),
+            };
+            HandLandmarks {
+                points: pts,
+                world_points: None,
+                confidence: 0.98,
+                is_right_hand: true,
+            }
+        };
+
+        let open: Vec<_> = (0..15).map(|i| make_pose(0, i)).collect();
+        let left: Vec<_> = (0..15).map(|i| make_pose(1, i)).collect();
+        let right: Vec<_> = (0..15).map(|i| make_pose(2, i)).collect();
+        let (mp_profile, _) = fit_personal_click_profile_for_backend(
+            &open,
+            &left,
+            &right,
+            LandmarkBackend::MediaPipe,
+        )
+        .expect("fit mediapipe profile");
+
+        let mut cfg = AppConfig::default();
+        cfg.compute.landmark_backend = LandmarkBackend::HandNet;
+        cfg.gestures.tilt_pinch_assist = false;
+        let mut pipe = CorePipeline::new(cfg);
+        pipe.set_personal_profile(Some(mp_profile));
+        assert!(!pipe.personal_profile_matches_backend());
+
+        let dt = 1.0 / 60.0;
+        pipe.update(Some(&left[0]), dt);
+        pipe.update(Some(&left[0]), dt);
+        assert_eq!(
+            pipe.state(),
+            GestureState::Tracking,
+            "MediaPipe profile must not fire when backend is HandNet"
+        );
+
+        let mut mp_cfg = pipe.config().clone();
+        mp_cfg.compute.landmark_backend = LandmarkBackend::MediaPipe;
+        pipe.update_config(mp_cfg);
+        assert!(pipe.personal_profile_matches_backend());
     }
 }

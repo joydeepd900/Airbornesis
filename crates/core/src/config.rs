@@ -41,6 +41,15 @@ pub enum ComputeProvider {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LandmarkBackend {
+    #[default]
+    #[serde(rename = "mediapipe")]
+    MediaPipe,
+    HandNet,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum PointerMode {
     #[default]
@@ -136,6 +145,7 @@ impl Default for CameraConfig {
 pub struct ComputeConfig {
     pub provider: ComputeProvider,
     pub intra_threads: usize,
+    pub landmark_backend: LandmarkBackend,
 }
 
 impl Default for ComputeConfig {
@@ -143,6 +153,7 @@ impl Default for ComputeConfig {
         Self {
             provider: ComputeProvider::Cpu,
             intra_threads: 2,
+            landmark_backend: LandmarkBackend::MediaPipe,
         }
     }
 }
@@ -192,6 +203,8 @@ pub struct GesturesConfig {
     pub tilt_pinch_assist: bool,
     /// Apply gentle temporal One Euro smoothing across gesture landmarks (excluding pointer anchor).
     pub smooth_landmarks: bool,
+    /// Opt-in conservative left-pinch assist from HandNet's multi-task ActionHead.
+    pub use_action_head_fusion: bool,
     pub enable_right_click: bool,
     pub enable_middle_click: bool,
     pub enable_scroll: bool,
@@ -219,6 +232,7 @@ impl Default for GesturesConfig {
             pinch_exit_ratio: 0.38,
             tilt_pinch_assist: true,
             smooth_landmarks: true,
+            use_action_head_fusion: false,
             enable_right_click: true,
             enable_middle_click: true,
             enable_scroll: true,
@@ -697,6 +711,51 @@ swipe_vertical_action = "volume"
         assert_eq!(entries.len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn landmark_backend_and_action_fusion_round_trip_with_legacy_defaults() {
+        let legacy_toml = r#"
+version = 1
+
+[compute]
+provider = "cpu"
+intra_threads = 2
+
+[gestures]
+enable_right_click = true
+"#;
+        let legacy = AppConfig::from_toml_str(legacy_toml).expect("parse legacy config");
+        assert_eq!(legacy.compute.landmark_backend, LandmarkBackend::MediaPipe);
+        assert!(!legacy.gestures.use_action_head_fusion);
+        assert!(
+            legacy
+                .to_toml_string()
+                .expect("serialize default backend")
+                .contains("landmark_backend = \"mediapipe\"")
+        );
+
+        let explicit_mp = r#"
+version = 1
+
+[compute]
+landmark_backend = "mediapipe"
+"#;
+        assert_eq!(
+            AppConfig::from_toml_str(explicit_mp)
+                .expect("parse explicit mediapipe")
+                .compute
+                .landmark_backend,
+            LandmarkBackend::MediaPipe
+        );
+
+        let mut cfg = AppConfig::default();
+        cfg.compute.landmark_backend = LandmarkBackend::HandNet;
+        cfg.gestures.use_action_head_fusion = true;
+        let encoded = cfg.to_toml_string().expect("serialize config");
+        assert!(encoded.contains("landmark_backend = \"hand_net\""));
+        assert!(encoded.contains("use_action_head_fusion = true"));
+        assert_eq!(AppConfig::from_toml_str(&encoded).expect("parse"), cfg);
     }
 
     #[test]
