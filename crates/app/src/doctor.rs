@@ -254,6 +254,7 @@ fn check_vision_and_providers(models_dir: &Path, config: &AppConfig) -> Vec<Doct
     let handpose_disk_present = handpose_path.is_file();
     let hand_net_present = hand_net_path.is_file();
     let embedded = cfg!(feature = "embed-models");
+    let hand_net_embedded = cfg!(feature = "embed-handnet");
     let mp_ready = (palm_disk_present && handpose_disk_present) || embedded;
 
     let providers = available_providers();
@@ -300,7 +301,7 @@ fn check_vision_and_providers(models_dir: &Path, config: &AppConfig) -> Vec<Doct
             }
         }
         LandmarkBackend::HandNet => {
-            if !hand_net_present || (!palm_disk_present && !embedded) {
+            if (!hand_net_present && !hand_net_embedded) || (!palm_disk_present && !embedded) {
                 let mut details = vec![format!(
                     "Expected Stage 1 ({PALM_MODEL_NAME}) and Stage 2 ({HAND_NET_MODEL_NAME}) in {}",
                     models_dir.display()
@@ -320,15 +321,20 @@ fn check_vision_and_providers(models_dir: &Path, config: &AppConfig) -> Vec<Doct
                 checks.push(check_directml_only(&providers, None));
                 return checks;
             }
-            let hn_kb = std::fs::metadata(&hand_net_path)
-                .map(|m| m.len() / 1024)
-                .unwrap_or(0);
+            let hn_label = if hand_net_present {
+                let hn_kb = std::fs::metadata(&hand_net_path)
+                    .map(|m| m.len() / 1024)
+                    .unwrap_or(0);
+                format!("{HAND_NET_MODEL_NAME} {hn_kb} KiB")
+            } else {
+                "embedded HandNet (`embed-handnet`)".to_string()
+            };
             let palm_label = if palm_disk_present {
                 format!("{PALM_MODEL_NAME} {palm_kb} KiB")
             } else {
                 "embedded palm detector".to_string()
             };
-            format!("HandNet ready ({palm_label}, {HAND_NET_MODEL_NAME} {hn_kb} KiB)")
+            format!("HandNet ready ({palm_label}, {hn_label})")
         }
     };
 
@@ -349,9 +355,9 @@ fn check_vision_and_providers(models_dir: &Path, config: &AppConfig) -> Vec<Doct
                     )];
                     match config.compute.landmark_backend {
                         LandmarkBackend::MediaPipe => {
-                            if hand_net_present {
+                            if hand_net_present || hand_net_embedded {
                                 details.push(format!(
-                                    "Optional HandNet model present ({HAND_NET_MODEL_NAME}); enable via `[compute] landmark_backend = \"hand_net\"`."
+                                    "Optional HandNet model ready ({HAND_NET_MODEL_NAME}); enable via `[compute] landmark_backend = \"hand_net\"`."
                                 ));
                             }
                         }
@@ -1217,7 +1223,11 @@ mod tests {
         let checks = check_vision_and_providers(&temp_dir, &cfg);
         let _ = std::fs::remove_dir_all(&temp_dir);
 
-        assert_eq!(checks[0].status, CheckStatus::Fail);
-        assert!(checks[0].summary.contains("HandNet"));
+        if cfg!(feature = "embed-models") && cfg!(feature = "embed-handnet") {
+            assert_eq!(checks[0].status, CheckStatus::Pass);
+        } else {
+            assert_eq!(checks[0].status, CheckStatus::Fail);
+            assert!(checks[0].summary.contains("HandNet"));
+        }
     }
 }

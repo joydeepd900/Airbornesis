@@ -34,9 +34,10 @@ const ZOOM_SCALE_UNITS: f32 = 1800.0;
 const ZOOM_DETENT_UNITS: f32 = 120.0;
 const ZOOM_REVERSE_HYSTERESIS_UNITS: f32 = 28.0;
 const INERTIA_MIN_UNITS_PER_S: f32 = 60.0;
-/// Normalized half-width of the locked virtual anchor box for fingertip swipes.
-pub const SWIPE_BOX_RADIUS: f32 = 0.11;
-/// Normalized half-width alias preserved for existing Pinky-Up callers/tests.
+/// Normalized vertical half-height of the locked square virtual anchor box for fingertip swipes.
+/// Horizontal half-width scales by `1 / frame_aspect` so the box is a true pixel-space square.
+pub const SWIPE_BOX_RADIUS: f32 = 0.085;
+/// Normalized half-height alias preserved for existing Pinky-Up callers/tests.
 pub const PINKY_SWIPE_BOX_RADIUS: f32 = SWIPE_BOX_RADIUS;
 /// Normalized vertical engagement threshold inside Pinky Swipe for continuous Volume glide.
 pub const PINKY_VOLUME_ENGAGE_RADIUS: f32 = 0.045;
@@ -218,6 +219,7 @@ pub struct GestureStateMachine {
     zoom_last_dir: i8,
     swipe_tip_filter: OneEuroFilter2D,
     swipe_origin: Vec2,
+    frame_aspect: f32,
     swipe_cooldown_until_s: f64,
     volume_glide_active: bool,
     prev_volume_y: f32,
@@ -286,6 +288,7 @@ impl GestureStateMachine {
                 lead_v1: 0.70,
             }),
             swipe_origin: Vec2::ZERO,
+            frame_aspect: 4.0 / 3.0,
             swipe_cooldown_until_s: -1.0,
             volume_glide_active: false,
             prev_volume_y: 0.0,
@@ -322,6 +325,18 @@ impl GestureStateMachine {
     #[must_use]
     pub const fn state(&self) -> GestureState {
         self.state
+    }
+
+    pub fn set_frame_dimensions(&mut self, width: u32, height: u32) {
+        if width > 0 && height > 0 {
+            self.frame_aspect = (width as f32 / height as f32).clamp(0.5, 3.0);
+        }
+    }
+
+    #[must_use]
+    pub fn swipe_box_half_extents(&self) -> Vec2 {
+        let aspect = self.frame_aspect.clamp(0.5, 3.0);
+        Vec2::new(SWIPE_BOX_RADIUS / aspect, SWIPE_BOX_RADIUS)
     }
 
     #[must_use]
@@ -1286,7 +1301,8 @@ impl GestureStateMachine {
         let check_horiz = horiz_enabled && (!vert_enabled || disp.x.abs() >= disp.y.abs());
         let check_vert = vert_enabled && (!horiz_enabled || disp.y.abs() > disp.x.abs());
 
-        let shortcut = if check_horiz && disp.x.abs() >= SWIPE_BOX_RADIUS {
+        let box_half = self.swipe_box_half_extents();
+        let shortcut = if check_horiz && disp.x.abs() >= box_half.x {
             match (horiz_action, disp.x < 0.0) {
                 (SwipeHorizontalAction::VirtualDesktop, true) => Some(SystemShortcut::DesktopNext),
                 (SwipeHorizontalAction::VirtualDesktop, false) => Some(SystemShortcut::DesktopPrev),
@@ -1296,7 +1312,7 @@ impl GestureStateMachine {
                 (SwipeHorizontalAction::MediaTracks, false) => Some(SystemShortcut::MediaNext),
                 (SwipeHorizontalAction::Disabled, _) => None,
             }
-        } else if check_vert && disp.y.abs() >= SWIPE_BOX_RADIUS {
+        } else if check_vert && disp.y.abs() >= box_half.y {
             match (vert_action, disp.y < 0.0) {
                 (SwipeVerticalAction::Overview, true) => Some(SystemShortcut::TaskOverview),
                 (SwipeVerticalAction::Overview, false) => Some(SystemShortcut::ShowDesktop),

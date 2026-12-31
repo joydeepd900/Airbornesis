@@ -97,6 +97,10 @@ impl CorePipeline {
         self.fsm.personal_profile_matches_backend()
     }
 
+    pub fn set_frame_dimensions(&mut self, width: u32, height: u32) {
+        self.fsm.set_frame_dimensions(width, height);
+    }
+
     #[must_use]
     pub fn swipe_origin(&self) -> Option<Vec2> {
         self.fsm.swipe_origin()

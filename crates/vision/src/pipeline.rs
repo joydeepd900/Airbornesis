@@ -21,6 +21,8 @@ const EMBEDDED_PALM_ONNX: &[u8] =
 #[cfg(feature = "embed-models")]
 const EMBEDDED_HANDPOSE_ONNX: &[u8] =
     include_bytes!("../../../assets/models/handpose_estimation_mediapipe_2023feb.onnx");
+#[cfg(feature = "embed-handnet")]
+const EMBEDDED_HAND_NET_ONNX: &[u8] = include_bytes!("../../../assets/models/hand_net_int8.onnx");
 
 const HAND_CONFIDENCE_THRESHOLD: f32 = 0.50;
 /// HandNet was trained on `2.6x` palm ROIs (measured hand-normalized optimum: `2.26x–2.60x`).
@@ -152,7 +154,7 @@ impl VisionPipeline {
             }
             LandmarkBackend::HandNet => {
                 let hand_net_path = models_dir.join(HAND_NET_MODEL_NAME);
-                if !hand_net_path.is_file() {
+                if !hand_net_path.is_file() && !cfg!(feature = "embed-handnet") {
                     return Err(VisionError::HandNetModelMissing {
                         model_path: hand_net_path,
                     });
@@ -264,16 +266,28 @@ impl VisionPipeline {
             }
             LandmarkBackend::HandNet => {
                 let hand_net_path = models_dir.join(HAND_NET_MODEL_NAME);
-                if !hand_net_path.is_file() {
-                    return Err(VisionError::HandNetModelMissing {
-                        model_path: hand_net_path,
-                    });
+                if hand_net_path.is_file() {
+                    Stage2Estimator::HandNet(HandNetSession::load_from_source(
+                        env,
+                        ModelSource::File(&hand_net_path),
+                        &config.compute,
+                    )?)
+                } else {
+                    #[cfg(feature = "embed-handnet")]
+                    {
+                        Stage2Estimator::HandNet(HandNetSession::load_from_source(
+                            env,
+                            ModelSource::Memory(EMBEDDED_HAND_NET_ONNX),
+                            &config.compute,
+                        )?)
+                    }
+                    #[cfg(not(feature = "embed-handnet"))]
+                    {
+                        return Err(VisionError::HandNetModelMissing {
+                            model_path: hand_net_path,
+                        });
+                    }
                 }
-                Stage2Estimator::HandNet(HandNetSession::load_from_source(
-                    env,
-                    ModelSource::File(&hand_net_path),
-                    &config.compute,
-                )?)
             }
         };
 

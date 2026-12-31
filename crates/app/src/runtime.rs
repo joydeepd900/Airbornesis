@@ -1068,6 +1068,7 @@ fn run_worker_loop(args: WorkerArgs) {
                 }
             };
 
+        state.core.set_frame_dimensions(frame.width, frame.height);
         let batch =
             state
                 .core

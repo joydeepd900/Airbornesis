@@ -14,7 +14,12 @@ When built from source or distributed as standalone binaries (with `--features e
 
 Model download scripts and pinned SHA-256 verification checksums live in [`assets/models/`](assets/models/README.md).
 
-> **Optional `Airbornesis-HandNet` (Beta) weights are not bundled:** Standalone release binaries (`--features embed-models`) incorporate only the Apache-2.0 MediaPipe models above. The optional external `hand_net_int8.onnx` file was trained via offline distillation using [**HaGRIDv2**](https://github.com/hukenovs/hagrid) (custom non-commercial research license) and [**WiLoR**](https://github.com/rolpotamias/WiLoR) / `wilor-mini` (`CC-BY-NC-ND 4.0`) + **MANO** (Max-Planck non-commercial research license), so it is excluded from Apache-2.0 binary bundles and intended solely for optional non-commercial testing/research.
+> **Optional `Airbornesis-HandNet` (Beta) weights (`--features embed-handnet`):** Standard Apache-2.0 release binaries (`--features embed-models`) incorporate only the Apache-2.0 MediaPipe models above. The optional `hand_net_int8.onnx` weights (when embedded via `--features embed-handnet` or placed on disk) are **not** licensed under Apache-2.0 — they were trained via offline distillation using:
+> - [**HaGRIDv2**](https://github.com/hukenovs/hagrid) — *"Public license with attribution and conditions reserved"* ([`en_us.pdf`](https://github.com/hukenovs/hagrid/blob/master/license/en_us.pdf)): a custom reworked `CC BY-SA 4.0`-style ShareAlike license (no non-commercial clause; requires attribution and ShareAlike on adapted material).
+> - [**WiLoR**](https://github.com/rolpotamias/WiLoR) / `wilor-mini` — **`CC BY-NC-ND 4.0`** (non-commercial, no derivatives).
+> - [**MANO**](https://mano.is.tue.mpg.de/license.html) (used by `WiLoR-mini` during offline pseudo-labeling) — Max-Planck **non-commercial scientific research license** (prohibits using the model to train neural networks for commercial use).
+>
+> Accordingly, `hand_net_int8.onnx` is intended strictly for **non-commercial testing/research** unless re-distilled with a commercially permissive teacher.
 
 ---
 

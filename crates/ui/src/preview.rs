@@ -280,7 +280,12 @@ impl PreviewCanvas {
                     painter.circle_filled(thumb_p, 7.5, dark_casing);
                     painter.circle_filled(thumb_p, 5.5, ACCENT_WHITE);
                 } else {
-                    let box_rect = norm_rect_to_screen(video_rect, swipe_box_bounds(origin));
+                    let aspect =
+                        (video_rect.width() / video_rect.height().max(1.0)).clamp(0.5, 3.0);
+                    let box_rect = norm_rect_to_screen(
+                        video_rect,
+                        swipe_box_bounds_for_aspect(origin, aspect),
+                    );
                     draw_dashed_rect(
                         &painter,
                         box_rect,
@@ -514,13 +519,21 @@ fn armed_swipe_visual(state: GestureState) -> Option<(usize, Color32)> {
     }
 }
 
-fn swipe_box_bounds(origin: Vec2) -> [f32; 4] {
+fn swipe_box_bounds_for_aspect(origin: Vec2, aspect: f32) -> [f32; 4] {
+    let safe_aspect = aspect.clamp(0.5, 3.0);
+    let half_x = SWIPE_BOX_RADIUS / safe_aspect;
+    let half_y = SWIPE_BOX_RADIUS;
     [
-        (origin.x - SWIPE_BOX_RADIUS).clamp(0.0, 1.0),
-        (origin.y - SWIPE_BOX_RADIUS).clamp(0.0, 1.0),
-        (origin.x + SWIPE_BOX_RADIUS).clamp(0.0, 1.0),
-        (origin.y + SWIPE_BOX_RADIUS).clamp(0.0, 1.0),
+        (origin.x - half_x).clamp(0.0, 1.0),
+        (origin.y - half_y).clamp(0.0, 1.0),
+        (origin.x + half_x).clamp(0.0, 1.0),
+        (origin.y + half_y).clamp(0.0, 1.0),
     ]
+}
+
+#[cfg(test)]
+fn swipe_box_bounds(origin: Vec2) -> [f32; 4] {
+    swipe_box_bounds_for_aspect(origin, 1.0)
 }
 
 fn norm_rect_to_screen(video_rect: Rect, bounds: [f32; 4]) -> Rect {
@@ -624,6 +637,21 @@ mod tests {
             Some((INDEX_TIP, BADGE_TEXT))
         );
         assert_eq!(armed_swipe_visual(GestureState::Tracking), None);
+
+        // Pixel-space square check on 4:3 and 16:9 frames.
+        for &(w, h) in &[(640.0_f32, 480.0_f32), (1280.0_f32, 720.0_f32)] {
+            let vrect = Rect::from_min_size(Pos2::ZERO, egui::vec2(w, h));
+            let srect = norm_rect_to_screen(
+                vrect,
+                swipe_box_bounds_for_aspect(Vec2::new(0.50, 0.50), w / h),
+            );
+            assert!(
+                (srect.width() - srect.height()).abs() < 1e-3,
+                "swipe box must be square on {w}x{h} (got {}x{})",
+                srect.width(),
+                srect.height()
+            );
+        }
     }
 
     #[test]

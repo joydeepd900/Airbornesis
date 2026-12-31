@@ -12,6 +12,7 @@ workspace = true
 [features]
 default = []
 embed-models = []
+embed-handnet = []
 cuda = ["ort/cuda"]
 openvino = ["ort/openvino"]
 dev-capture = []

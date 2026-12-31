@@ -88,7 +88,7 @@ stateDiagram-v2
     Tracking --> ZoomActive: Thumb+Index+Middle V-spread (85 ms)
     ZoomActive --> Tracking: V-spread closed (Ctrl+Wheel)
     Tracking --> SwipeArmed: Pinky-Up (3F) or Index-Up (4F) (75 ms)
-    SwipeArmed --> Tracking: Box edge (+/-0.11) or Volume glide release
+    SwipeArmed --> Tracking: Square box edge (+/-0.085) or Volume glide release
     Tracking --> NoHand: Hand lost >=3 frames (release_all)
 ```
 
