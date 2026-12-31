@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use airbornesis_core::AppConfig;
+use airbornesis_core::{AppConfig, LandmarkBackend};
 use airbornesis_platform::{CameraFactory, LatestFrameMailbox, NokhwaCameraFactory};
 use airbornesis_vision::{
     ACTION_INPUT_SIZE, ACTION_TENSOR_LEN, HAND_INPUT_SIZE, HAND_NET_NUM_KEYPOINTS,
@@ -711,7 +711,9 @@ pub fn run_path_c_shadow_benchmark(
         eprintln!("Nothing to benchmark (target_frames = 0).");
         return ExitCode::SUCCESS;
     }
-    let mut vision = match VisionPipeline::load_from_dir(models_dir, config) {
+    let mut mp_config = config.clone();
+    mp_config.compute.landmark_backend = LandmarkBackend::MediaPipe;
+    let mut vision = match VisionPipeline::load_from_dir(models_dir, &mp_config) {
         Ok(v) => v,
         Err(err) => {
             eprintln!("Failed to load vision models: {err}");
@@ -1014,7 +1016,9 @@ pub fn run_path_c_closed_loop_benchmark(
         eprintln!("Nothing to benchmark (target_frames = 0).");
         return ExitCode::SUCCESS;
     }
-    let mut vision = match VisionPipeline::load_from_dir(models_dir, config) {
+    let mut mp_config = config.clone();
+    mp_config.compute.landmark_backend = LandmarkBackend::MediaPipe;
+    let mut vision = match VisionPipeline::load_from_dir(models_dir, &mp_config) {
         Ok(v) => v,
         Err(err) => {
             eprintln!("Failed to load vision models: {err}");

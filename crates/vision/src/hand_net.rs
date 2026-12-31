@@ -5,7 +5,7 @@
 //! - Outputs (exact order):
 //!   0. `simcc_x`       `[1, 21, 384]` `f32` (`b / 2.0` crop px)
 //!   1. `simcc_y`       `[1, 21, 384]` `f32` (`b / 2.0` crop px)
-//!   2. `rel_z`         `[1, 21]`      `f32` (wrist-subtracted WiLoR meters)
+//!   2. `rel_z`         `[1, 21]`      `f32` (wrist-subtracted MediaPipe crop-relative depth `z/224`)
 //!   3. `presence`      `[1, 1]`       `f32` (raw logit; gate strictly on sigmoid >= 0.5)
 //!   4. `handedness`    `[1, 1]`       `f32` (raw logit; matches MediaPipe polarity directly)
 //!   5. `action_logits` `[1, 10]`      `f32` (ordered `CLASS_NAMES`; never overrides presence)

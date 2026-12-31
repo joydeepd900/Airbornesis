@@ -14,12 +14,13 @@ When built from source or distributed as standalone binaries (with `--features e
 
 Model download scripts and pinned SHA-256 verification checksums live in [`assets/models/`](assets/models/README.md).
 
-> **Optional `Airbornesis-HandNet` (Beta) weights (`--features embed-handnet`):** Standard Apache-2.0 release binaries (`--features embed-models`) incorporate only the Apache-2.0 MediaPipe models above. The optional `hand_net_int8.onnx` weights (when embedded via `--features embed-handnet` or placed on disk) are **not** licensed under Apache-2.0 — they were trained via offline distillation using:
-> - [**HaGRIDv2**](https://github.com/hukenovs/hagrid) — *"Public license with attribution and conditions reserved"* ([`en_us.pdf`](https://github.com/hukenovs/hagrid/blob/master/license/en_us.pdf)): a custom reworked `CC BY-SA 4.0`-style ShareAlike license (no non-commercial clause; requires attribution and ShareAlike on adapted material).
-> - [**WiLoR**](https://github.com/rolpotamias/WiLoR) / `wilor-mini` — **`CC BY-NC-ND 4.0`** (non-commercial, no derivatives).
-> - [**MANO**](https://mano.is.tue.mpg.de/license.html) (used by `WiLoR-mini` during offline pseudo-labeling) — Max-Planck **non-commercial scientific research license** (prohibits using the model to train neural networks for commercial use).
+> **Optional `Airbornesis-HandNet` (Beta) weights (`--features embed-handnet`):** Airbornesis application source code and standard release binaries (`--features embed-models`) are licensed under **Apache-2.0** and incorporate only the Apache-2.0 MediaPipe models above. The optional `hand_net_int8.onnx` model artifact (when embedded via `--features embed-handnet` or placed on disk) is distilled **fresh** (zero `WiLoR` or `MANO` weights/labels) using:
+> - [**`timm/mobilenetv4_conv_small.e2400_r224_in1k`**](https://huggingface.co/timm/mobilenetv4_conv_small.e2400_r224_in1k) (student backbone initialization) — **`Apache-2.0`**.
+> - [**Google MediaPipe `hand_landmarker.task`**](https://ai.google.dev/edge/mediapipe/solutions/vision/hand_landmarker) (`hand_landmarks_detector.tflite`, Full FP16, offline pseudo-label teacher) — **`Apache-2.0`**.
+> - **Author-captured webcam sessions (`s01`–`s05`)** — owned by the Airbornesis author (`Apache-2.0`-compatible).
+> - [**HaGRIDv2**](https://github.com/hukenovs/hagrid) (training corpus) — *"Public license with attribution and conditions reserved"* ([`en_us.pdf`](https://github.com/hukenovs/hagrid/blob/master/license/en_us.pdf)): a custom reworked **`CC BY-SA 4.0`-style ShareAlike license** (no non-commercial clause and no no-derivatives clause; requires attribution and ShareAlike on Adapted Material).
 >
-> Accordingly, `hand_net_int8.onnx` is intended strictly for **non-commercial testing/research** unless re-distilled with a commercially permissive teacher.
+> To satisfy ShareAlike transparently and keep app code cleanly separated under `Apache-2.0`, the separate `hand_net_int8.onnx` weight artifact is disclosed and shared under HaGRIDv2's **`CC BY-SA 4.0`-style ShareAlike terms** with attribution to HaGRIDv2 and Google MediaPipe. Full labeling, training, export, and quantization scripts are maintained in `airbornesis-ml`.
 
 ---
 
