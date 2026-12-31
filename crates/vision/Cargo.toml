@@ -12,8 +12,10 @@ workspace = true
 [features]
 default = []
 embed-models = []
+embed-handnet = []
 cuda = ["ort/cuda"]
 openvino = ["ort/openvino"]
+dev-capture = []
 
 [dependencies]
 airbornesis-core.workspace = true
@@ -25,3 +27,11 @@ ort = { workspace = true, features = ["directml"] }
 
 [dev-dependencies]
 image.workspace = true
+
+[[example]]
+name = "smoke_path_b"
+required-features = ["dev-capture"]
+
+[[example]]
+name = "smoke_path_c"
+required-features = ["dev-capture"]

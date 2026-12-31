@@ -2,8 +2,9 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use airbornesis_core::{
-    AppConfig, ControlCommand, GestureState, HandLandmarks, MIN_CALIBRATION_SAMPLES_PER_CLASS,
-    RuntimeBridge, TelemetrySnapshot, Vec2, fit_personal_click_profile,
+    AppConfig, ControlCommand, GestureState, HandLandmarks, LandmarkBackend,
+    MIN_CALIBRATION_SAMPLES_PER_CLASS, RuntimeBridge, TelemetrySnapshot, Vec2,
+    fit_personal_click_profile_for_backend,
 };
 use eframe::egui::{self, CornerRadius, Order, Stroke};
 
@@ -119,6 +120,23 @@ impl CalibrationWizard {
         config_path: &Path,
         bridge: &RuntimeBridge,
     ) {
+        self.step_personal_click_capture_for_backend(
+            lm,
+            phase_elapsed_s,
+            config_path,
+            bridge,
+            LandmarkBackend::MediaPipe,
+        );
+    }
+
+    pub fn step_personal_click_capture_for_backend(
+        &mut self,
+        lm: &HandLandmarks,
+        phase_elapsed_s: f32,
+        config_path: &Path,
+        bridge: &RuntimeBridge,
+        model_backend: LandmarkBackend,
+    ) {
         let is_new_sample = self.last_captured_lm.as_ref() != Some(lm) && lm.confidence >= 0.50;
         if is_new_sample {
             self.last_captured_lm = Some(*lm);
@@ -164,10 +182,11 @@ impl CalibrationWizard {
                 if phase_elapsed_s >= 2.0
                     && self.right_samples.len() >= MIN_CALIBRATION_SAMPLES_PER_CLASS
                 {
-                    match fit_personal_click_profile(
+                    match fit_personal_click_profile_for_backend(
                         &self.open_samples,
                         &self.left_samples,
                         &self.right_samples,
+                        model_backend,
                     ) {
                         Ok((profile, summary)) => {
                             let prof_path = AppConfig::personal_click_profile_path(config_path);
@@ -268,7 +287,14 @@ impl CalibrationWizard {
                         self.ui_practice_sandbox(ui, telemetry);
                     }
                     CalibrationStep::PersonalClick => {
-                        self.ui_personal_click_fit(ctx, ui, telemetry, config_path, bridge);
+                        self.ui_personal_click_fit(
+                            ctx,
+                            ui,
+                            telemetry,
+                            config.compute.landmark_backend,
+                            config_path,
+                            bridge,
+                        );
                     }
                 }
 
@@ -525,6 +551,7 @@ impl CalibrationWizard {
         ctx: &egui::Context,
         ui: &mut egui::Ui,
         telemetry: &TelemetrySnapshot,
+        model_backend: LandmarkBackend,
         config_path: &Path,
         bridge: &RuntimeBridge,
     ) {
@@ -553,7 +580,13 @@ impl CalibrationWizard {
                 .personal_phase_started
                 .map_or(0.0, |t| t.elapsed().as_secs_f32());
             if let Some(lm) = &telemetry.latest_landmarks {
-                self.step_personal_click_capture(lm, elapsed, config_path, bridge);
+                self.step_personal_click_capture_for_backend(
+                    lm,
+                    elapsed,
+                    config_path,
+                    bridge,
+                    model_backend,
+                );
             } else if elapsed >= 4.5 {
                 self.personal_phase = PersonalClickPhase::Failed(
                     "No hand detected during calibration. Keep hand in view and retry.".to_string(),

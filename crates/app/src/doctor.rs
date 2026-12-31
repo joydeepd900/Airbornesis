@@ -4,17 +4,16 @@ use std::process::ExitCode;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use airbornesis_core::{AppConfig, ComputeProvider};
+use airbornesis_core::{AppConfig, ComputeProvider, LandmarkBackend};
 #[cfg(any(target_os = "linux", test))]
 use airbornesis_platform::PlatformError;
 use airbornesis_platform::{
     CameraDeviceInfo, CameraFactory, NokhwaCameraFactory, create_input_injector, enumerate_cameras,
     parse_hotkey_spec,
 };
-use airbornesis_vision::{VisionPipeline, available_providers};
-
-const PALM_MODEL_NAME: &str = "palm_detection_mediapipe_2023feb.onnx";
-const HANDPOSE_MODEL_NAME: &str = "handpose_estimation_mediapipe_2023feb.onnx";
+use airbornesis_vision::{
+    HAND_NET_MODEL_NAME, HANDPOSE_MODEL_NAME, PALM_MODEL_NAME, VisionPipeline, available_providers,
+};
 const PROBE_WARMUP_FRAMES: usize = 3;
 const PROBE_WARMUP_TIMEOUT: Duration = Duration::from_millis(800);
 const PROBE_SAMPLE_TARGET_FRAMES: usize = 30;
@@ -191,8 +190,11 @@ fn check_config(config_path: &Path) -> (AppConfig, DoctorCheck) {
                 name: "Config",
                 status: CheckStatus::Pass,
                 summary: format!(
-                    "Loaded cleanly (pointer={:?}, camera=#{}, provider={:?})",
-                    cfg.pointer.mode, cfg.camera.device_index, cfg.compute.provider
+                    "Loaded cleanly (pointer={:?}, camera=#{}, provider={:?}, backend={:?})",
+                    cfg.pointer.mode,
+                    cfg.camera.device_index,
+                    cfg.compute.provider,
+                    cfg.compute.landmark_backend
                 ),
                 details: Vec::new(),
             },
@@ -247,8 +249,13 @@ fn check_hotkey(config: &AppConfig) -> DoctorCheck {
 fn check_vision_and_providers(models_dir: &Path, config: &AppConfig) -> Vec<DoctorCheck> {
     let palm_path = models_dir.join(PALM_MODEL_NAME);
     let handpose_path = models_dir.join(HANDPOSE_MODEL_NAME);
-    let disk_present = palm_path.is_file() && handpose_path.is_file();
+    let hand_net_path = models_dir.join(HAND_NET_MODEL_NAME);
+    let palm_disk_present = palm_path.is_file();
+    let handpose_disk_present = handpose_path.is_file();
+    let hand_net_present = hand_net_path.is_file();
     let embedded = cfg!(feature = "embed-models");
+    let hand_net_embedded = cfg!(feature = "embed-handnet");
+    let mp_ready = (palm_disk_present && handpose_disk_present) || embedded;
 
     let providers = available_providers();
     let provider_names: Vec<&str> = providers
@@ -262,34 +269,73 @@ fn check_vision_and_providers(models_dir: &Path, config: &AppConfig) -> Vec<Doct
         .collect();
 
     let mut checks = Vec::new();
+    let palm_kb = std::fs::metadata(&palm_path)
+        .map(|m| m.len() / 1024)
+        .unwrap_or(0);
 
-    if !disk_present && !embedded {
-        checks.push(DoctorCheck {
-            name: "ONNX Models",
-            status: CheckStatus::Fail,
-            summary: format!("Missing ONNX models in {}", models_dir.display()),
-            details: vec![
-                format!("Expected: {PALM_MODEL_NAME} and {HANDPOSE_MODEL_NAME}"),
-                "Run `bash assets/models/download_models.sh` (Linux) or `powershell -ExecutionPolicy Bypass -File assets/models/download_models.ps1` (Windows)."
-                    .to_string(),
-            ],
-        });
-        checks.push(check_directml_only(&providers, None));
-        return checks;
-    }
-
-    let source_desc = if disk_present {
-        let palm_kb = std::fs::metadata(&palm_path)
-            .map(|m| m.len() / 1024)
-            .unwrap_or(0);
-        let hand_kb = std::fs::metadata(&handpose_path)
-            .map(|m| m.len() / 1024)
-            .unwrap_or(0);
-        format!(
-            "Disk FP32 models ready ({PALM_MODEL_NAME} {palm_kb} KiB, {HANDPOSE_MODEL_NAME} {hand_kb} KiB)"
-        )
-    } else {
-        "Using embedded FP32 ONNX models (`embed-models`)".to_string()
+    let source_desc = match config.compute.landmark_backend {
+        LandmarkBackend::MediaPipe => {
+            if !palm_disk_present && !embedded || !handpose_disk_present && !embedded {
+                checks.push(DoctorCheck {
+                    name: "ONNX Models",
+                    status: CheckStatus::Fail,
+                    summary: format!("Missing ONNX models in {}", models_dir.display()),
+                    details: vec![
+                        format!("Expected: {PALM_MODEL_NAME} and {HANDPOSE_MODEL_NAME}"),
+                        "Run `bash assets/models/download_models.sh` (Linux) or `powershell -ExecutionPolicy Bypass -File assets/models/download_models.ps1` (Windows)."
+                            .to_string(),
+                    ],
+                });
+                checks.push(check_directml_only(&providers, None));
+                return checks;
+            }
+            if palm_disk_present && handpose_disk_present {
+                let hand_kb = std::fs::metadata(&handpose_path)
+                    .map(|m| m.len() / 1024)
+                    .unwrap_or(0);
+                format!(
+                    "MediaPipe disk models ready ({PALM_MODEL_NAME} {palm_kb} KiB, {HANDPOSE_MODEL_NAME} {hand_kb} KiB)"
+                )
+            } else {
+                "Using embedded MediaPipe FP32 ONNX models (`embed-models`)".to_string()
+            }
+        }
+        LandmarkBackend::HandNet => {
+            if (!hand_net_present && !hand_net_embedded) || (!palm_disk_present && !embedded) {
+                let mut details = vec![format!(
+                    "Expected Stage 1 ({PALM_MODEL_NAME}) and Stage 2 ({HAND_NET_MODEL_NAME}) in {}",
+                    models_dir.display()
+                )];
+                if mp_ready {
+                    details.push(
+                        "MediaPipe fallback models are intact; switch `[compute] landmark_backend = \"mediapipe\"` in config.toml if needed."
+                            .to_string(),
+                    );
+                }
+                checks.push(DoctorCheck {
+                    name: "ONNX Models",
+                    status: CheckStatus::Fail,
+                    summary: format!("Missing HandNet model in {}", models_dir.display()),
+                    details,
+                });
+                checks.push(check_directml_only(&providers, None));
+                return checks;
+            }
+            let hn_label = if hand_net_present {
+                let hn_kb = std::fs::metadata(&hand_net_path)
+                    .map(|m| m.len() / 1024)
+                    .unwrap_or(0);
+                format!("{HAND_NET_MODEL_NAME} {hn_kb} KiB")
+            } else {
+                "embedded HandNet (`embed-handnet`)".to_string()
+            };
+            let palm_label = if palm_disk_present {
+                format!("{PALM_MODEL_NAME} {palm_kb} KiB")
+            } else {
+                "embedded palm detector".to_string()
+            };
+            format!("HandNet ready ({palm_label}, {hn_label})")
+        }
     };
 
     match VisionPipeline::load_from_dir(models_dir, config) {
@@ -301,6 +347,27 @@ fn check_vision_and_providers(models_dir: &Path, config: &AppConfig) -> Vec<Doct
                 Ok(_) => {
                     let warmup_ms = t0.elapsed().as_secs_f32() * 1000.0;
                     let fallback = active_provider.contains("fallback");
+                    let mut details = vec![format!(
+                        "Available providers: {} (configured: {:?}, threads={})",
+                        provider_names.join(", "),
+                        config.compute.provider,
+                        config.compute.intra_threads
+                    )];
+                    match config.compute.landmark_backend {
+                        LandmarkBackend::MediaPipe => {
+                            if hand_net_present || hand_net_embedded {
+                                details.push(format!(
+                                    "Optional HandNet model ready ({HAND_NET_MODEL_NAME}); enable via `[compute] landmark_backend = \"hand_net\"`."
+                                ));
+                            }
+                        }
+                        LandmarkBackend::HandNet => {
+                            details.push(format!(
+                                "Backend: hand_net (action_head_fusion={}, MediaPipe fallback ready={mp_ready})",
+                                config.gestures.use_action_head_fusion
+                            ));
+                        }
+                    }
                     checks.push(DoctorCheck {
                         name: "ONNX Models",
                         status: if fallback {
@@ -311,12 +378,7 @@ fn check_vision_and_providers(models_dir: &Path, config: &AppConfig) -> Vec<Doct
                         summary: format!(
                             "{source_desc}; active EP={active_provider}, warmup={warmup_ms:.1} ms"
                         ),
-                        details: vec![format!(
-                            "Available providers: {} (configured: {:?}, threads={})",
-                            provider_names.join(", "),
-                            config.compute.provider,
-                            config.compute.intra_threads
-                        )],
+                        details,
                     });
                 }
                 Err(err) => {
@@ -1145,6 +1207,27 @@ mod tests {
                     .iter()
                     .any(|d| d.contains("download_models"))
             );
+        }
+    }
+
+    #[test]
+    fn doctor_missing_hand_net_model_reports_fail_with_fallback_hint() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "airbornesis_doctor_handnet_missing_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).expect("mkdir");
+        let mut cfg = AppConfig::default();
+        cfg.compute.landmark_backend = LandmarkBackend::HandNet;
+        let checks = check_vision_and_providers(&temp_dir, &cfg);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+
+        if cfg!(feature = "embed-models") && cfg!(feature = "embed-handnet") {
+            assert_eq!(checks[0].status, CheckStatus::Pass);
+        } else {
+            assert_eq!(checks[0].status, CheckStatus::Fail);
+            assert!(checks[0].summary.contains("HandNet"));
         }
     }
 }

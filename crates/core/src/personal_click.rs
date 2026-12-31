@@ -5,7 +5,7 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::config::{ConfigError, write_atomic_toml};
+use crate::config::{ConfigError, LandmarkBackend, write_atomic_toml};
 use crate::landmarks::{
     HandLandmarks, INDEX_DIP, INDEX_MCP, INDEX_PIP, INDEX_TIP, MIDDLE_DIP, MIDDLE_MCP, MIDDLE_PIP,
     MIDDLE_TIP, PINKY_DIP, PINKY_MCP, PINKY_PIP, RING_DIP, RING_MCP, RING_PIP, RING_TIP, THUMB_IP,
@@ -59,6 +59,8 @@ pub struct CalibrationFitSummary {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PersonalClickProfile {
     pub version: u32,
+    #[serde(default)]
+    pub model_backend: LandmarkBackend,
     pub train_accuracy: f32,
     pub sample_counts: [usize; PERSONAL_CLASS_COUNT],
     pub feature_mean: [f32; PERSONAL_FEATURE_DIM],
@@ -243,11 +245,27 @@ pub fn extract_click_features(lm: &HandLandmarks) -> [f32; PERSONAL_FEATURE_DIM]
 }
 
 /// Fits a calibrated 3-class (`Open`, `LeftPinch`, `RightPinch`) `[32 -> 16 -> 3]` MLP
-/// purely in Rust over captured frames (`< 80 ms` local fit on CPU).
+/// purely in Rust over captured frames (`< 80 ms` local fit on CPU), tagged as `MediaPipe`.
 pub fn fit_personal_click_profile(
     open_samples: &[HandLandmarks],
     left_samples: &[HandLandmarks],
     right_samples: &[HandLandmarks],
+) -> Result<(PersonalClickProfile, CalibrationFitSummary), CalibrationFitError> {
+    fit_personal_click_profile_for_backend(
+        open_samples,
+        left_samples,
+        right_samples,
+        LandmarkBackend::MediaPipe,
+    )
+}
+
+/// Fits a calibrated 3-class (`Open`, `LeftPinch`, `RightPinch`) `[32 -> 16 -> 3]` MLP
+/// tagged for the active Stage-2 landmark backend so scale-mismatched profiles never cross-fire.
+pub fn fit_personal_click_profile_for_backend(
+    open_samples: &[HandLandmarks],
+    left_samples: &[HandLandmarks],
+    right_samples: &[HandLandmarks],
+    model_backend: LandmarkBackend,
 ) -> Result<(PersonalClickProfile, CalibrationFitSummary), CalibrationFitError> {
     let start = Instant::now();
 
@@ -434,6 +452,7 @@ pub fn fit_personal_click_profile(
 
     let profile = PersonalClickProfile {
         version: 1,
+        model_backend,
         train_accuracy: final_acc,
         sample_counts,
         feature_mean: mean,
@@ -736,5 +755,39 @@ mod tests {
         let err = fit_personal_click_profile(&open, &left, &right)
             .expect_err("identical open/left/right samples must be rejected by separation gate");
         assert!(matches!(err, CalibrationFitError::LowSeparation { .. }));
+    }
+
+    #[test]
+    fn profile_backend_tag_defaults_to_mediapipe_and_round_trips() {
+        let open: Vec<_> = (0..15)
+            .map(|i| sample_hand(0.15 + i as f32 * 0.001, true))
+            .collect();
+        let mut left = open.clone();
+        for lm in &mut left {
+            lm.points[THUMB_TIP] = Vec3::new(
+                lm.points[INDEX_TIP].x - 0.01,
+                lm.points[INDEX_TIP].y + 0.01,
+                0.0,
+            );
+        }
+        let mut right = open.clone();
+        for lm in &mut right {
+            lm.points[THUMB_TIP] =
+                Vec3::new(lm.points[MIDDLE_TIP].x, lm.points[MIDDLE_TIP].y + 0.01, 0.0);
+        }
+
+        let (profile, _) =
+            fit_personal_click_profile_for_backend(&open, &left, &right, LandmarkBackend::HandNet)
+                .expect("fit hand_net profile");
+        assert_eq!(profile.model_backend, LandmarkBackend::HandNet);
+        let serialized = profile.to_toml_string().expect("serialize profile");
+        assert!(serialized.contains("model_backend = \"hand_net\""));
+        let decoded = PersonalClickProfile::from_toml_str(&serialized).expect("decode profile");
+        assert_eq!(decoded.model_backend, LandmarkBackend::HandNet);
+
+        // Legacy TOML without `model_backend` must default to MediaPipe.
+        let legacy = serialized.replace("model_backend = \"hand_net\"\n", "");
+        let legacy_decoded = PersonalClickProfile::from_toml_str(&legacy).expect("decode legacy");
+        assert_eq!(legacy_decoded.model_backend, LandmarkBackend::MediaPipe);
     }
 }

@@ -18,6 +18,8 @@ path = "src/main.rs"
 [features]
 default = []
 embed-models = ["airbornesis-vision/embed-models"]
+embed-handnet = ["airbornesis-vision/embed-handnet"]
+dev-capture = ["airbornesis-vision/dev-capture", "dep:eframe", "dep:png"]
 
 [dependencies]
 airbornesis-core.workspace = true
@@ -26,3 +28,5 @@ airbornesis-ui.workspace = true
 airbornesis-vision.workspace = true
 ctrlc.workspace = true
 directories.workspace = true
+eframe = { workspace = true, optional = true }
+png = { workspace = true, optional = true }

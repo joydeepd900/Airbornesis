@@ -62,4 +62,10 @@ Get-VerifiedFile `
     -FallbackUrl "https://huggingface.co/opencv/handpose_estimation_mediapipe/resolve/main/handpose_estimation_mediapipe_2023feb.onnx" `
     -ExpectedSha256 "db0898ae717b76b075d9bf563af315b29562e11f8df5027a1ef07b02bef6d81c"
 
+Get-VerifiedFile `
+    -FileName "hand_net_int8.onnx" `
+    -PrimaryUrl "https://huggingface.co/joydeepd900/airbornesis-handnet/resolve/6e96fd79d12db6763886a1396b264871a1c17bdb/hand_net_int8.onnx" `
+    -FallbackUrl "https://huggingface.co/joydeepd900/airbornesis-handnet/resolve/main/hand_net_int8.onnx" `
+    -ExpectedSha256 "04dda4a180fcce05ee8bc62b328686a62c97ededef3acb0113f20920a8392596"
+
 Write-Host "All requested ONNX models are ready in $ScriptDir"

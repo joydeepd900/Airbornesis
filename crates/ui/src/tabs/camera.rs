@@ -1,6 +1,6 @@
 use airbornesis_core::{
-    AppConfig, CameraConfig, ComputeConfig, ComputeProvider, ControlCommand, RuntimeBridge,
-    TelemetrySnapshot,
+    AppConfig, CameraConfig, ComputeConfig, ComputeProvider, ControlCommand, LandmarkBackend,
+    RuntimeBridge, TelemetrySnapshot,
 };
 use eframe::egui;
 
@@ -206,8 +206,43 @@ pub fn show_with_pip(
 
                     setting_row_wide(
                         ui,
+                        "Landmark Model",
+                        Some("Optional experimental model (MediaPipe is default)"),
+                        true,
+                        |ui| {
+                            *changed |= segmented_control(
+                                ui,
+                                &mut config.compute.landmark_backend,
+                                &[
+                                    (LandmarkBackend::MediaPipe, "MediaPipe"),
+                                    (LandmarkBackend::HandNet, "HandNet (Beta)"),
+                                ],
+                            );
+                        },
+                    );
+
+                    if config.compute.landmark_backend == LandmarkBackend::HandNet {
+                        setting_row(
+                            ui,
+                            "Action Assist",
+                            Some("Optional neural left-pinch assist"),
+                            true,
+                            false,
+                            |ui| {
+                                *changed |= pill_toggle_switch(
+                                    ui,
+                                    &mut config.gestures.use_action_head_fusion,
+                                    "Action Assist",
+                                )
+                                .changed();
+                            },
+                        );
+                    }
+
+                    setting_row_wide(
+                        ui,
                         "Execution Provider",
-                        Some("Hardware backend for MediaPipe ONNX"),
+                        Some("Hardware backend for local ONNX inference"),
                         true,
                         |ui| {
                             *changed |=

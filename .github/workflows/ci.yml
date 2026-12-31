@@ -50,13 +50,13 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Clippy (embed-models)
-        run: cargo clippy -p airbornesis-vision -p airbornesis-app --features embed-models --all-targets -- -D warnings
+        run: cargo clippy -p airbornesis-vision -p airbornesis-app --features "embed-models embed-handnet" --all-targets -- -D warnings
 
       - name: Test (workspace)
         run: cargo test --workspace
 
       - name: Test (embed-models)
-        run: cargo test -p airbornesis-vision -p airbornesis-app --features embed-models
+        run: cargo test -p airbornesis-vision -p airbornesis-app --features "embed-models embed-handnet"
 
   windows:
     name: Windows (x86_64)
@@ -81,10 +81,10 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Clippy (embed-models)
-        run: cargo clippy -p airbornesis-vision -p airbornesis-app --features embed-models --all-targets -- -D warnings
+        run: cargo clippy -p airbornesis-vision -p airbornesis-app --features "embed-models embed-handnet" --all-targets -- -D warnings
 
       - name: Test (workspace)
         run: cargo test --workspace
 
       - name: Test (embed-models)
-        run: cargo test -p airbornesis-vision -p airbornesis-app --features embed-models
+        run: cargo test -p airbornesis-vision -p airbornesis-app --features "embed-models embed-handnet"

@@ -25,7 +25,7 @@ jobs:
         run: powershell -ExecutionPolicy Bypass -File assets/models/download_models.ps1
 
       - name: Build standalone Windows release
-        run: cargo build --release -p airbornesis-app --features embed-models
+        run: cargo build --release -p airbornesis-app --features "embed-models embed-handnet"
 
       - name: Package Windows binary
         shell: pwsh
@@ -71,7 +71,7 @@ jobs:
         run: bash assets/models/download_models.sh
 
       - name: Build standalone Linux release
-        run: cargo build --release -p airbornesis-app --features embed-models
+        run: cargo build --release -p airbornesis-app --features "embed-models embed-handnet"
 
       - name: Package Linux binary
         run: |
@@ -126,6 +126,8 @@ jobs:
 
           body = textwrap.dedent(f"""\
           > **Windows SmartScreen Notice:** `Airbornesis-windows-x86_64.exe` is open-source software and currently **unsigned** (no paid Authenticode certificate), so Windows may show *"Windows protected your PC"* on first launch. Click **More info → Run anyway**, verify the SHA-256 checksum below, or [build from source](https://github.com/{repo}#option-b-build-from-source).
+
+          > **Bundled Models & Licenses:** Airbornesis source code is **Apache-2.0**. Releases embed both the Apache-2.0 MediaPipe models (default) and the optional **`Airbornesis-HandNet` (Beta)** artifact ([`joydeepd900/airbornesis-handnet`](https://huggingface.co/joydeepd900/airbornesis-handnet), `CC BY-SA 4.0`-style ShareAlike — zero WiLoR/MANO weights). See `THIRD_PARTY_NOTICES.md` for full attribution.
 
           ### SHA-256 Checksums
           | Asset | SHA-256 |

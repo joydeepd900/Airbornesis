@@ -14,6 +14,14 @@ When built from source or distributed as standalone binaries (with `--features e
 
 Model download scripts and pinned SHA-256 verification checksums live in [`assets/models/`](assets/models/README.md).
 
+> **Optional `Airbornesis-HandNet` (Beta) weights (`--features embed-handnet`):** Airbornesis application source code and standard `--features embed-models` builds are licensed under **Apache-2.0** and incorporate only the Apache-2.0 MediaPipe models above. Standalone release binaries built with `--features "embed-models embed-handnet"` also embed the separate [`hand_net_int8.onnx`](https://huggingface.co/joydeepd900/airbornesis-handnet) model artifact (commit [`6e96fd7`](https://huggingface.co/joydeepd900/airbornesis-handnet/tree/6e96fd79d12db6763886a1396b264871a1c17bdb)), distilled **fresh** (zero `WiLoR` or `MANO` weights/labels) using:
+> - [**`timm/mobilenetv4_conv_small.e2400_r224_in1k`**](https://huggingface.co/timm/mobilenetv4_conv_small.e2400_r224_in1k) (student backbone initialization) — **`Apache-2.0`**.
+> - [**Google MediaPipe `hand_landmarker.task`**](https://ai.google.dev/edge/mediapipe/solutions/vision/hand_landmarker) (`hand_landmarks_detector.tflite`, Full FP16, offline pseudo-label teacher) — **`Apache-2.0`**.
+> - **Author-captured webcam sessions (`s01`–`s05`)** — owned by the Airbornesis author (`Apache-2.0`-compatible).
+> - [**HaGRIDv2**](https://github.com/hukenovs/hagrid) (training corpus) — *"Public license with attribution and conditions reserved"* ([`en_us.pdf`](https://github.com/hukenovs/hagrid/blob/master/license/en_us.pdf)): a custom reworked **`CC BY-SA 4.0`-style ShareAlike license** (no non-commercial clause and no no-derivatives clause; requires attribution and ShareAlike on Adapted Material).
+>
+> To satisfy ShareAlike transparently and keep app code cleanly separated under `Apache-2.0`, the separate `hand_net_int8.onnx` weight artifact is disclosed and shared under HaGRIDv2's **`CC BY-SA 4.0`-style ShareAlike terms** with attribution to HaGRIDv2 and Google MediaPipe. Full labeling, training, export, and quantization scripts are maintained in `airbornesis-ml`.
+
 ---
 
 ## Bundled Fonts (SIL Open Font License 1.1)
