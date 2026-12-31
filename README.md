@@ -3,7 +3,7 @@
 <img src="assets/branding/readme_header.png" alt="Airbornesis" width="680" />
 
 <p>
-  <a href="https://github.com/joydeepd900/Airbornesis/releases/latest"><img src="https://img.shields.io/badge/release-v0.2.0-brightgreen?style=flat-square" alt="Latest Release v0.2.0" /></a>
+  <a href="https://github.com/joydeepd900/Airbornesis/releases/latest"><img src="https://img.shields.io/badge/release-v0.3.0-brightgreen?style=flat-square" alt="Latest Release v0.3.0" /></a>
   <img src="https://img.shields.io/badge/platform-Windows%2011%20%7C%20Linux%20(Wayland%20%7C%20X11)-555555?style=flat-square" alt="Platform Windows 11 and Linux Wayland X11" />
   <img src="https://img.shields.io/badge/rust-1.95%2B-B7410E?style=flat-square" alt="Rust 1.95+" />
   <img src="https://img.shields.io/badge/license-Apache--2.0-lightgrey?style=flat-square" alt="License Apache-2.0" />
@@ -38,6 +38,7 @@
 - **Windows 11 Touchpad Sync:** Reads Windows Precision Touchpad settings (`Alt+Tab`, `Virtual Desktops`, `Overview`, `Media Tracks`, `Volume`) with an instant **Swap 3F ↔ 4F** toggle.
 - **Safety First:** Automatic `ReleaseAll` failsafe on hand loss (`>= 3` frames), pause, camera disconnect (with bounded auto-reconnect backoff), global hotkey (`Ctrl+Shift+Alt+A`), `Ctrl+C`, or exit.
 - **Native & Lightweight:** Built in Rust (`eframe`/`egui` Glow renderer + `ort` ONNX Runtime + Win32 `SendInput` / Linux `/dev/uinput`) with zero-GPU/CPU overhead when minimized to tray.
+- **Optional `HandNet (Beta)` Backend:** `MediaPipe` remains the bundled default. Testers with the optional `hand_net_int8.onnx` weight file can switch under **Camera & Compute → Landmark Model** (see [`Guide.md`](Guide.md) and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for setup and provenance details).
 
 ---
 

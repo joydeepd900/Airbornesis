@@ -135,8 +135,9 @@ idle_timeout_ms = 1500
 crowd_filter = false
 
 [compute]
-provider = "cpu"       # "cpu" | "directml" | "cuda" | "openvino"
+provider = "cpu"                # "cpu" | "directml" | "cuda" | "openvino"
 intra_threads = 2
+landmark_backend = "mediapipe"  # "mediapipe" (default) | "hand_net" (optional beta)
 
 [pointer]
 mode = "relative"      # "relative" | "absolute"
@@ -156,6 +157,7 @@ pinch_enter_ratio = 0.28
 pinch_exit_ratio = 0.38
 tilt_pinch_assist = true
 smooth_landmarks = true
+use_action_head_fusion = false  # opt-in left-pinch assist when landmark_backend = "hand_net"
 enable_right_click = true
 enable_middle_click = true
 enable_scroll = true
@@ -181,6 +183,7 @@ linux_workspace_shortcut = "auto"                        # "auto" | "super_page_
 ## 6. Troubleshooting Quick Tips
 
 - **Quick system health check:** Run `Airbornesis --doctor` to verify config parsing, ONNX model warmup, DirectML/CPU execution providers, live webcam FPS, `/dev/uinput` + `input` group membership, and Linux workspace shortcuts.
+- **Testing the optional `HandNet (Beta)` model:** Standalone releases embed MediaPipe only (kept as default). If you have the optional `hand_net_int8.onnx` file, place it in `<folder beside binary>/assets/models/`, `~/.local/share/airbornesis/models/` (Linux), or `%LOCALAPPDATA%\Airbornesis\data\models\` (Windows) — or pass `--models-dir <dir>` — then select **HandNet (Beta)** under **Camera & Compute → Landmark Model**. Existing MediaPipe `personal_click.toml` profiles are automatically skipped while on `HandNet` and resume if you switch back to `MediaPipe`.
 - **Left Click misses under slight hand tilt / double-clicks drift:** Keep **Tilt Pinch Assist** and **Smooth Landmarks** enabled under **Gestures** (`true` by default) and **Double-Click Snap** under **Pointer** (`420 ms` default). If your webcam blurs bent fingertips in dim backlighting, face a front light source and pinch the Thumb cleanly against either the tip or side pad of the Index finger while keeping Middle/Ring/Pinky upright.
 - **People walking behind your desk (shared spaces):** Airbornesis already favors larger foreground palms on initial acquisition and remembers your last hand location briefly (`4s`) across short hand drops. If background people keep catching tracking when you raise your hand, turn on **Crowd Filter** under **Camera** (`crowd_filter = true`) so Stage-1 acquisition rejects smaller/distant background palms (`< 5.5%` frame height, raising up to `11%` after holding your hand for `500 ms`).
 - **Webcam disconnected or busy:** Airbornesis releases all held inputs immediately, keeps transient decode glitches from dropping the stream, and retries camera connection automatically with bounded exponential backoff (`~15.5s` across 5 attempts). If the camera remains disconnected after retries exhaust, reconnect it (or choose another device in **Camera**) and click **Resume**.

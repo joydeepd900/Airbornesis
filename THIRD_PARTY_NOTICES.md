@@ -14,6 +14,8 @@ When built from source or distributed as standalone binaries (with `--features e
 
 Model download scripts and pinned SHA-256 verification checksums live in [`assets/models/`](assets/models/README.md).
 
+> **Optional `Airbornesis-HandNet` (Beta) weights are not bundled:** Standalone release binaries (`--features embed-models`) incorporate only the Apache-2.0 MediaPipe models above. The optional external `hand_net_int8.onnx` file was trained via offline distillation using [**HaGRIDv2**](https://github.com/hukenovs/hagrid) (custom non-commercial research license) and [**WiLoR**](https://github.com/rolpotamias/WiLoR) / `wilor-mini` (`CC-BY-NC-ND 4.0`) + **MANO** (Max-Planck non-commercial research license), so it is excluded from Apache-2.0 binary bundles and intended solely for optional non-commercial testing/research.
+
 ---
 
 ## Bundled Fonts (SIL Open Font License 1.1)

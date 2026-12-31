@@ -207,7 +207,7 @@ pub fn show_with_pip(
                     setting_row_wide(
                         ui,
                         "Landmark Model",
-                        Some("HandNet runs faster with MediaPipe as fallback"),
+                        Some("Optional experimental model (MediaPipe is default)"),
                         true,
                         |ui| {
                             *changed |= segmented_control(
@@ -215,7 +215,7 @@ pub fn show_with_pip(
                                 &mut config.compute.landmark_backend,
                                 &[
                                     (LandmarkBackend::MediaPipe, "MediaPipe"),
-                                    (LandmarkBackend::HandNet, "HandNet"),
+                                    (LandmarkBackend::HandNet, "HandNet (Beta)"),
                                 ],
                             );
                         },
