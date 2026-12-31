@@ -38,7 +38,7 @@
 - **Windows 11 Touchpad Sync:** Reads Windows Precision Touchpad settings (`Alt+Tab`, `Virtual Desktops`, `Overview`, `Media Tracks`, `Volume`) with an instant **Swap 3F ↔ 4F** toggle.
 - **Safety First:** Automatic `ReleaseAll` failsafe on hand loss (`>= 3` frames), pause, camera disconnect (with bounded auto-reconnect backoff), global hotkey (`Ctrl+Shift+Alt+A`), `Ctrl+C`, or exit.
 - **Native & Lightweight:** Built in Rust (`eframe`/`egui` Glow renderer + `ort` ONNX Runtime + Win32 `SendInput` / Linux `/dev/uinput`) with zero-GPU/CPU overhead when minimized to tray.
-- **Optional `HandNet (Beta)` Backend:** `MediaPipe` remains the bundled default. Testers with the optional `hand_net_int8.onnx` weight file can switch under **Camera & Compute → Landmark Model** (see [`Guide.md`](Guide.md) and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for setup and provenance details).
+- **Optional `HandNet (Beta)` Backend:** `MediaPipe` remains the default. Standalone releases also embed `Airbornesis-HandNet` (`hand_net_int8.onnx`, ~2× faster live CPU tracking) — switch anytime under **Camera & Compute → Landmark Model** (see [`Guide.md`](Guide.md) and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for provenance and license terms).
 
 ---
 
